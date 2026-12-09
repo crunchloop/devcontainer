@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **runtime** — `MountSpec.BindPropagation` sets a bind mount's mount
+  propagation (Docker's `BindOptions.Propagation`: `rslave`, `rshared`,
+  …). The older `Propagation` field is Docker's bind *consistency* and
+  keeps that meaning. Compose sources carry it too: an extra bind's
+  propagation becomes the service volume's `bind.propagation` on both
+  backends.
+
+### Fixed
+
+- **compose** — a service volume's `bind.propagation` is no longer
+  dropped: the native orchestrator passes it to the container, and the
+  shell-out backend's run override keeps it on the volumes it rewrites.
+
 ## [0.5.6] - 2026-11-19
 
 ### Security

@@ -305,6 +305,9 @@ func toMobyMounts(in []runtime.MountSpec) []mount.Mount {
 		if m.Propagation != "" {
 			mm.Consistency = mount.Consistency(m.Propagation)
 		}
+		if m.BindPropagation != "" && m.Type == runtime.MountBind {
+			mm.BindOptions = &mount.BindOptions{Propagation: mount.Propagation(m.BindPropagation)}
+		}
 		out = append(out, mm)
 	}
 	return out

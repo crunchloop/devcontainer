@@ -89,3 +89,23 @@ type plainErr string
 
 func (e plainErr) Error() string { return string(e) }
 func simpleErr(s string) error   { return plainErr(s) }
+
+// A bind's propagation reaches Docker as BindOptions.Propagation, not as
+// the consistency the older Propagation field carries; other mounts and
+// binds without one get no BindOptions.
+func TestToMobyMounts_BindPropagation(t *testing.T) {
+	got := toMobyMounts([]runtime.MountSpec{
+		{Type: runtime.MountBind, Source: "/dap", Target: "/dap", ReadOnly: true, BindPropagation: "rslave"},
+		{Type: runtime.MountBind, Source: "/host", Target: "/c"},
+		{Type: runtime.MountVolume, Source: "vol", Target: "/data", BindPropagation: "rslave"},
+	})
+	if got[0].BindOptions == nil || got[0].BindOptions.Propagation != mount.PropagationRSlave || got[0].Consistency != "" {
+		t.Errorf("[0] = %+v", got[0])
+	}
+	if got[1].BindOptions != nil {
+		t.Errorf("[1] BindOptions = %+v, want nil", got[1].BindOptions)
+	}
+	if got[2].BindOptions != nil {
+		t.Errorf("[2] BindOptions = %+v, want nil for a volume", got[2].BindOptions)
+	}
+}

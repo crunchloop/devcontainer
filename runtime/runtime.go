@@ -458,6 +458,13 @@ type MountSpec struct {
 	Target      string
 	ReadOnly    bool
 	Propagation string // host bind consistency: "consistent" | "cached" | "delegated" | "" (Linux default)
+	// BindPropagation is a bind mount's mount propagation, Docker's
+	// BindOptions.Propagation: "rprivate" | "private" | "rshared" |
+	// "shared" | "rslave" | "slave". Empty leaves the daemon's default
+	// (rprivate). Only meaningful with Type == MountBind. A slave or
+	// shared bind needs a source that is itself on a shared or slave
+	// mount; the daemon refuses the container start otherwise.
+	BindPropagation string
 }
 
 type MountType string

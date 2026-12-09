@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	composetypes "github.com/compose-spec/compose-go/v2/types"
 )
 
 func TestWriteBuildOverride_BasicShape(t *testing.T) {
@@ -310,5 +312,29 @@ func TestWriteRunOverride_DeterministicEnvOrder(t *testing.T) {
 	b, _ := os.ReadFile(dst2)
 	if string(a) != string(b) {
 		t.Errorf("output not deterministic:\n%s\n---\n%s", a, b)
+	}
+}
+
+// An extra bind's propagation, and an existing volume's, are written as
+// compose's bind.propagation.
+func TestWriteRunOverride_EmitsBindPropagation(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "dc-run.yaml")
+	existing := &composetypes.Project{Services: composetypes.Services{"app": composetypes.ServiceConfig{
+		Name: "app",
+		Volumes: []composetypes.ServiceVolumeConfig{
+			{Type: composetypes.VolumeTypeBind, Source: "/mnt", Target: "/mnt", Bind: &composetypes.ServiceVolumeBind{Propagation: "rshared"}},
+		},
+	}}}
+	if err := WriteRunOverride(dst, existing, Override{
+		Service:         "app",
+		ExtraBindMounts: []BindMount{{Source: "/dap", Target: "/dap", ReadOnly: true, Propagation: "rslave"}},
+	}); err != nil {
+		t.Fatalf("WriteRunOverride: %v", err)
+	}
+	body, _ := os.ReadFile(dst)
+	for _, want := range []string{"propagation: rslave", "propagation: rshared"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("dc-run.yaml missing %q\n%s", want, body)
+		}
 	}
 }

@@ -128,6 +128,10 @@ type BindMount struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	// Propagation is the bind's mount propagation (compose's
+	// bind.propagation: rprivate, rslave, rshared, ...). Empty leaves
+	// the daemon's default.
+	Propagation string
 }
 
 // Mount describes one non-bind mount in the override: a named or
@@ -322,12 +326,16 @@ func mergedVolumes(project *composetypes.Project, ov Override) ([]any, []string,
 		targets[v.Target] = struct{}{}
 	}
 	for _, b := range ov.ExtraBindMounts {
-		out = append(out, map[string]any{
+		volume := map[string]any{
 			"type":      "bind",
 			"source":    b.Source,
 			"target":    b.Target,
 			"read_only": b.ReadOnly,
-		})
+		}
+		if b.Propagation != "" {
+			volume["bind"] = map[string]any{"propagation": b.Propagation}
+		}
+		out = append(out, volume)
 		targets[b.Target] = struct{}{}
 	}
 	var named []string
@@ -364,6 +372,9 @@ func serializeServiceVolume(v composetypes.ServiceVolumeConfig) map[string]any {
 	}
 	if v.Volume != nil && v.Volume.NoCopy {
 		out["volume"] = map[string]any{"nocopy": true}
+	}
+	if v.Bind != nil && v.Bind.Propagation != "" {
+		out["bind"] = map[string]any{"propagation": v.Bind.Propagation}
 	}
 	if v.Tmpfs != nil {
 		tmpfs := map[string]any{}
