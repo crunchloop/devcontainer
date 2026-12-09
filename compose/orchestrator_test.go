@@ -1337,3 +1337,22 @@ func TestUp_HookEditCannotRemoveExistingContainer(t *testing.T) {
 		t.Errorf("runCalls=%d, want %d: nothing should be recreated", rt.runCalls, runsBefore)
 	}
 }
+
+// A bind's compose propagation reaches the RunSpec the runtime sees.
+func TestServiceToRunSpec_CarriesBindPropagation(t *testing.T) {
+	svc := composetypes.ServiceConfig{
+		Name:  "app",
+		Image: "alpine",
+		Volumes: []composetypes.ServiceVolumeConfig{
+			{Type: composetypes.VolumeTypeBind, Source: "/dap", Target: "/dap", ReadOnly: true, Bind: &composetypes.ServiceVolumeBind{Propagation: "rslave"}},
+			{Type: composetypes.VolumeTypeBind, Source: "/code", Target: "/app"},
+		},
+	}
+	spec, err := serviceToRunSpec(&Plan{ProjectName: "dc-x"}, svc, nil, "hash", "", func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("serviceToRunSpec: %v", err)
+	}
+	if len(spec.Mounts) != 2 || spec.Mounts[0].BindPropagation != "rslave" || spec.Mounts[1].BindPropagation != "" {
+		t.Errorf("Mounts = %+v", spec.Mounts)
+	}
+}

@@ -1034,9 +1034,10 @@ func composeBindMounts(cfg *config.ResolvedConfig, opts UpOptions) []compose.Bin
 	for _, m := range opts.ExtraMounts {
 		if m.Type == runtime.MountBind && m.Source != "" && m.Target != "" {
 			out = append(out, compose.BindMount{
-				Source:   m.Source,
-				Target:   m.Target,
-				ReadOnly: m.ReadOnly,
+				Source:      m.Source,
+				Target:      m.Target,
+				ReadOnly:    m.ReadOnly,
+				Propagation: m.BindPropagation,
 			})
 		}
 	}

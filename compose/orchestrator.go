@@ -657,12 +657,16 @@ func serviceToRunSpec(
 
 	mounts := make([]runtime.MountSpec, 0, len(svc.Volumes))
 	for _, v := range svc.Volumes {
-		mounts = append(mounts, runtime.MountSpec{
+		spec := runtime.MountSpec{
 			Type:     mountTypeOf(v.Type),
 			Source:   mountSourceOf(v, plan.ProjectName),
 			Target:   v.Target,
 			ReadOnly: v.ReadOnly,
-		})
+		}
+		if v.Type == composetypes.VolumeTypeBind && v.Bind != nil {
+			spec.BindPropagation = v.Bind.Propagation
+		}
+		mounts = append(mounts, spec)
 	}
 
 	// Namespace modes, resolved to HostConfig syntax. A service that

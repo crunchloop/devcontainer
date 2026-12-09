@@ -227,3 +227,15 @@ func TestUpComposeShellout_CarriesFeatureVolumeMount(t *testing.T) {
 		t.Errorf("project volume = %+v (declared=%v), want dc-test_dind-var-lib-docker-abc123", vol, ok)
 	}
 }
+
+// An extra bind's propagation is carried onto the compose bind.
+func TestComposeBindMounts_CarriesPropagation(t *testing.T) {
+	cfg := dindCfg(t)
+	binds := composeBindMounts(cfg, UpOptions{ExtraMounts: []runtime.MountSpec{
+		{Type: runtime.MountBind, Source: "/dap", Target: "/dap", ReadOnly: true, BindPropagation: "rslave"},
+	}})
+	last := binds[len(binds)-1]
+	if last.Target != "/dap" || last.Propagation != "rslave" || !last.ReadOnly {
+		t.Errorf("last bind = %+v", last)
+	}
+}

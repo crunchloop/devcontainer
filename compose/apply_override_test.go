@@ -227,3 +227,27 @@ func TestApplyRunOverride_RoundTripsThroughConfigHash(t *testing.T) {
 		t.Error("ApplyRunOverride did not change ConfigHash; orchestrator reuse-check would skip recreation")
 	}
 }
+
+// An extra bind's propagation becomes the service volume's bind option.
+func TestApplyRunOverride_CarriesBindPropagation(t *testing.T) {
+	proj := projectForApply()
+	if err := ApplyRunOverride(proj, "app", Override{
+		Service: "app",
+		ExtraBindMounts: []BindMount{
+			{Source: "/dap", Target: "/dap", ReadOnly: true, Propagation: "rslave"},
+			{Source: "/plain", Target: "/plain"},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRunOverride: %v", err)
+	}
+	byTarget := map[string]composetypes.ServiceVolumeConfig{}
+	for _, v := range proj.Services["app"].Volumes {
+		byTarget[v.Target] = v
+	}
+	if v := byTarget["/dap"]; v.Bind == nil || v.Bind.Propagation != "rslave" || !v.ReadOnly {
+		t.Errorf("/dap volume = %+v", v)
+	}
+	if v := byTarget["/plain"]; v.Bind != nil {
+		t.Errorf("/plain volume bind = %+v, want nil", v.Bind)
+	}
+}

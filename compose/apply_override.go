@@ -89,12 +89,16 @@ func ApplyRunOverride(project *composetypes.Project, primaryService string, ov O
 		if _, exists := existingTargets[b.Target]; exists {
 			continue
 		}
-		svc.Volumes = append(svc.Volumes, composetypes.ServiceVolumeConfig{
+		volume := composetypes.ServiceVolumeConfig{
 			Type:     composetypes.VolumeTypeBind,
 			Source:   b.Source,
 			Target:   b.Target,
 			ReadOnly: b.ReadOnly,
-		})
+		}
+		if b.Propagation != "" {
+			volume.Bind = &composetypes.ServiceVolumeBind{Propagation: b.Propagation}
+		}
+		svc.Volumes = append(svc.Volumes, volume)
 		existingTargets[b.Target] = struct{}{}
 	}
 	// Volumes and tmpfs follow the same target dedupe. A named volume
