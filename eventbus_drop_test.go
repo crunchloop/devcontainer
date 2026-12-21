@@ -206,36 +206,59 @@ func TestBuildDrops_NoCompletionWarns(t *testing.T) {
 // dropped itself, its count and the completion are reported by a
 // WarnEvent sent ahead of the next event that fits.
 func TestBuildDrops_LostCompletionWarns(t *testing.T) {
-	out := make(chan events.Event, 1)
+	out := make(chan events.Event, 2)
 	bus := newEventBus(events.NewEmitter(nil), out)
 	b := newSteppedBuild(bus)
 	b.line("first")
-	b.line("second") // dropped: out is full
+	b.line("second")
+	b.line("third") // dropped: out is full
 	b.completed("sha256:lost")
 	b.line("after")
 
 	b.step(nil) // first: delivered
-	b.step(nil) // second: dropped
+	b.step(nil) // second: delivered
+	b.step(nil) // third: dropped
 	b.step(nil) // completion (Dropped 1): dropped
 	var got []events.Event
-	b.step(func() { got = collect(out) }) // room for the report
+	b.step(func() { got = collect(out) }) // room for the report and "after"
 	bus.Close()
 	got = append(got, collect(out)...)
 
-	if len(got) != 2 {
-		t.Fatalf("received %d events %+v, want 2", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("received %d events %+v, want 4", len(got), got)
 	}
-	if l, ok := got[0].(events.BuildLogEvent); !ok || l.Line != "first" {
-		t.Errorf("event 0 = %+v, want line %q", got[0], "first")
-	}
-	// The report takes the one free slot ahead of "after", which is
-	// dropped in turn and reported at Close if there is room then.
-	w, ok := got[1].(events.WarnEvent)
+	w, ok := got[2].(events.WarnEvent)
 	if !ok || w.Code != events.WarnCodeEventsDropped || w.Dropped != 2 {
-		t.Errorf("event 1 = %+v, want a drop warning for 2 events (the line and the completion)", got[1])
+		t.Errorf("event 2 = %+v, want a drop warning for 2 events (the line and the completion)", got[2])
+	}
+	if l, ok := got[3].(events.BuildLogEvent); !ok || l.Line != "after" {
+		t.Errorf("event 3 = %+v, want line %q", got[3], "after")
+	}
+}
+
+// TestDropReport_DoesNotPushOutNextEvent: with one free slot, an owed
+// report waits and the event takes the slot, so a report never costs
+// the caller the event behind it.
+func TestDropReport_DoesNotPushOutNextEvent(t *testing.T) {
+	out := make(chan events.Event, 2)
+	bus := newEventBus(events.NewEmitter(nil), out)
+	bus.Emit(events.ContainerCreatingEvent{})
+	bus.Emit(events.ContainerCreatedEvent{ContainerID: "c1"})
+	bus.Emit(events.ContainerStartedEvent{}) // dropped
+	<-out                                    // one free slot
+	ch := bus.BuildChan(events.BuildSourceImage)
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:kept"}
+	bus.Close() // finds out full: the report stays owed
+
+	got := collect(out)
+	if len(got) != 2 {
+		t.Fatalf("received %+v, want ContainerCreated and the completion", got)
+	}
+	if c, ok := got[1].(events.BuildCompletedEvent); !ok || c.ImageID != "sha256:kept" {
+		t.Errorf("event 1 = %+v, want the BuildCompletedEvent", got[1])
 	}
 	if bus.lost != 1 {
-		t.Errorf("unreported drops = %d, want 1 (the line after the report)", bus.lost)
+		t.Errorf("owed drops = %d, want 1", bus.lost)
 	}
 }
 

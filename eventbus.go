@@ -48,18 +48,28 @@ func (b *eventBus) Emit(ev events.Event) {
 	if b == nil || b.out == nil {
 		return
 	}
-	if !b.send(ev) {
-		b.addLost(1)
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
+	if !b.sendLocked(ev) {
+		b.lost++
 	}
 }
 
 // send stamps ev and sends it to out without blocking, first sending
-// the report of earlier drops if one is owed. It reports whether ev
-// was sent; a drop of ev is not counted here.
+// the report of earlier drops if one is owed and there is room for both.
+// It reports whether ev was sent; a drop of ev is not counted here.
 func (b *eventBus) send(ev events.Event) bool {
 	b.sendMu.Lock()
 	defer b.sendMu.Unlock()
-	b.reportLostLocked()
+	return b.sendLocked(ev)
+}
+
+func (b *eventBus) sendLocked(ev events.Event) bool {
+	// The report goes first only if ev still fits after it: a report
+	// must not push out the event behind it.
+	if b.free() >= 2 {
+		b.reportLostLocked()
+	}
 	stamped, ok := withStamp(ev, b.emitter.Stamp())
 	if !ok {
 		return true // not an event the bus surfaces: nothing was lost
@@ -67,15 +77,25 @@ func (b *eventBus) send(ev events.Event) bool {
 	return events.Send(b.out, stamped)
 }
 
-// addLost counts n dropped events and tries to report them at once.
+// addLost counts n dropped events. They are reported ahead of the next
+// event that fits, or by Close.
 func (b *eventBus) addLost(n int) {
 	if n <= 0 {
 		return
 	}
 	b.sendMu.Lock()
-	defer b.sendMu.Unlock()
 	b.lost += n
-	b.reportLostLocked()
+	b.sendMu.Unlock()
+}
+
+// free is how many more events out can buffer. The bus sends under
+// sendMu, so between the check and its sends free only grows, as the
+// caller reads, unless something else sends to out too; then it is a
+// hint, and an event it lets through to a full channel is still
+// counted as dropped. An unbuffered out has no room to check: the
+// report is then left to Close.
+func (b *eventBus) free() int {
+	return cap(b.out) - len(b.out)
 }
 
 // reportLostLocked sends the WarnEvent for the events lost so far, if
@@ -175,7 +195,7 @@ func (b *eventBus) translateLoop(in <-chan runtime.BuildEvent) {
 		// by the bus) and not yet reported.
 		dropped int
 	)
-	// endBuild hands the current build's unreported drops to the bus's
+	// endBuild leaves the current build's unreported drops to the bus's
 	// WarnEvent report: no BuildCompletedEvent of the build will.
 	endBuild := func() {
 		b.addLost(dropped)

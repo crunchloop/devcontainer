@@ -84,7 +84,10 @@ func (BuildLayerEvent) EventType() string { return TypeBuildLayer }
 // one per pull), and is zero when the consumer kept up. Drops this
 // event cannot report (a build that fails before completing, or a
 // BuildCompletedEvent that is dropped itself) are reported by a
-// WarnEvent with Code WarnCodeEventsDropped instead.
+// WarnEvent with Code WarnCodeEventsDropped instead. One case goes
+// uncounted: events the runtime drops at the very end of a build,
+// while the engine's internal buffer is still full, have no later
+// event to carry their count (see runtime.BuildEvent.Dropped).
 type BuildCompletedEvent struct {
 	Base
 	Source     BuildSource
