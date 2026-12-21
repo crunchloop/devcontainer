@@ -168,10 +168,11 @@ func streamBuildOutput(ctx context.Context, body io.ReadCloser, out *buildEventS
 		if msg.Error != "" {
 			return fmt.Errorf("build failed: %s", msg.Error)
 		}
-		if line := strings.TrimRight(msg.Stream, "\n"); line != "" {
+		if line := strings.TrimRight(foldRedrawLines(msg.Stream), "\n"); line != "" {
 			out.send(runtime.BuildEvent{
-				Kind:    runtime.BuildEventLog,
-				Message: line,
+				Kind:     runtime.BuildEventLog,
+				Message:  line,
+				Progress: !strings.Contains(line, "\n") && isProgressLine(line),
 			})
 		}
 		if msg.Status != "" {

@@ -43,6 +43,19 @@ func (BuildStartEvent) EventType() string { return TypeBuildStart }
 // written in devcontainer.json, e.g. "ghcr.io/devcontainers/features/go:1",
 // or in the dependsOn that pulled it in. It is empty for every other step,
 // and for output without a BuildKit vertex (classic builder).
+//
+// Line is the line's final state: output that redraws a line with a
+// bare carriage return ("50%\r100%") is reported once, as the text
+// written last ("100%"); a "\r\n" line ending is an ordinary line end,
+// and a redraw that only wipes the line does not replace the one before.
+//
+// Progress marks a line that looks like a line of a progress meter
+// drawn with plain newlines, such as wget's dot meter
+// ("  1024K .......... .......... 50% 2.10M 1s"). Such lines are still
+// delivered, so the raw output stays available; a consumer may fold a
+// run of them per Vertex and Stream (keeping the last) or hide them.
+// Detection is conservative: a line not recognized as a meter has
+// Progress false.
 type BuildLogEvent struct {
 	Base
 	Source     BuildSource
@@ -51,6 +64,7 @@ type BuildLogEvent struct {
 	Vertex     string
 	VertexName string
 	Feature    string
+	Progress   bool
 }
 
 func (BuildLogEvent) EventType() string { return TypeBuildLog }

@@ -300,6 +300,7 @@ func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start ti
 			Vertex:     be.Vertex,
 			VertexName: be.VertexName,
 			Feature:    feature,
+			Progress:   be.Progress,
 		}
 	}
 }

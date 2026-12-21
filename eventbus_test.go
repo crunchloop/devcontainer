@@ -128,6 +128,15 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 	}
 }
 
+func TestTranslateBuildEvent_LogProgress(t *testing.T) {
+	src := events.BuildSourceFeatures
+	line := "     0K .......... .......... 50% 1.00M 1s"
+	got := translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: line, Progress: true}, src, time.Time{}, "")
+	if want := (events.BuildLogEvent{Source: src, Stream: "stdout", Line: line, Progress: true}); got != want {
+		t.Errorf("log event = %+v, want %+v", got, want)
+	}
+}
+
 func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 	src := events.BuildSourceDockerfile
 
