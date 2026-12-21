@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/crunchloop/devcontainer/internal/linebuf"
 	"github.com/crunchloop/devcontainer/runtime"
 )
 
@@ -18,7 +18,7 @@ const (
 	// maxLogLineBytes caps one emitted log line. A line that grows past
 	// it, with no newline yet, is emitted in pieces of at most this
 	// size.
-	maxLogLineBytes = 16 << 10
+	maxLogLineBytes = linebuf.MaxLineBytes
 
 	// maxOpenLineBuffers caps how many (vertex, stream) pairs may hold
 	// an unterminated line at once. Opening one more flushes the least
@@ -66,7 +66,7 @@ const buildkitStreamStderr = 2
 // decoder keeps the unterminated tail per (vertex, stream) and emits
 // only whole lines, each tagged with its vertex, the vertex's name and
 // its stream. Carriage-return redraws within a line are folded to the
-// line's final state (see progress.go). A tail is flushed as a line
+// line's final state (see package linebuf). A tail is flushed as a line
 // when its vertex completes, when it grows past maxLogLineBytes, when
 // its buffer is evicted (see maxOpenLineBuffers), and at the end of the
 // build (flush).
@@ -338,7 +338,7 @@ func decodeLog(buf []byte) (l vertexLogRecord, ok bool) {
 
 // handleLog appends a VertexLog chunk to its (vertex, stream) buffer,
 // emits every whole line, and keeps the unterminated tail, compacted
-// to the redraws it can still need (compactRedraws). The tail is
+// to the redraws it can still need (linebuf.CompactRedraws). The tail is
 // emitted at once if the vertex has already completed: no completion
 // will come to flush it. Such late output is therefore folded only
 // within each chunk.
@@ -357,9 +357,9 @@ func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, out *buildEventSende
 		d.emitLine(key, data[:i], out)
 		data = data[i+1:]
 	}
-	data = compactRedraws(data)
-	for splitsAtCap(data) {
-		cut := lineCut(data, maxLogLineBytes)
+	data = linebuf.CompactRedraws(data)
+	for linebuf.SplitsAtCap(data) {
+		cut := linebuf.LineCut(data, maxLogLineBytes)
 		d.emitLine(key, data[:cut], out)
 		data = data[cut:]
 	}
@@ -432,13 +432,13 @@ func (d *buildkitTraceDecoder) flushKey(k lineKey, out *buildEventSender) {
 }
 
 // emitLine emits one line of a vertex's output, folded to its final
-// state (foldRedraws). Empty lines are dropped, as they always were. A
+// state (linebuf.FoldRedraws). Empty lines are dropped, as they always were. A
 // line is at most maxLogLineBytes here: handleLog splits longer tails,
 // and a complete line longer than that is split too.
 func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventSender) {
-	line = foldRedraws(line)
+	line = linebuf.FoldRedraws(line)
 	for len(line) > maxLogLineBytes {
-		cut := lineCut(line, maxLogLineBytes)
+		cut := linebuf.LineCut(line, maxLogLineBytes)
 		d.emitLine(k, line[:cut], out)
 		line = line[cut:]
 	}
@@ -453,7 +453,7 @@ func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventS
 	d.emit(out, runtime.BuildEvent{
 		Kind:       runtime.BuildEventLog,
 		Message:    msg,
-		Progress:   isProgressLine(msg),
+		Progress:   linebuf.IsProgressLine(msg),
 		Stream:     streamName(k.stream),
 		Vertex:     k.vertex,
 		VertexName: name,
@@ -463,18 +463,6 @@ func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventS
 // emit is the decoder's single point of output.
 func (d *buildkitTraceDecoder) emit(out *buildEventSender, ev runtime.BuildEvent) {
 	out.send(ev)
-}
-
-// lineCut returns where to split b (len(b) > limit) so the first piece
-// is at most limit bytes and, when b is valid UTF-8, ends on a rune
-// boundary.
-func lineCut(b []byte, limit int) int {
-	for cut := limit; cut > limit-utf8.UTFMax && cut > 0; cut-- {
-		if utf8.RuneStart(b[cut]) {
-			return cut
-		}
-	}
-	return limit
 }
 
 // streamName maps a BuildKit VertexLog stream number to the event

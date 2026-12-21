@@ -1,4 +1,4 @@
-package docker
+package linebuf
 
 import (
 	"bytes"
@@ -6,21 +6,21 @@ import (
 	"strings"
 )
 
-// Progress meters in build output come in two shapes.
+// Progress meters in command output come in two shapes.
 //
 // Carriage-return redraws ("(Reading database ... 5%\r(Reading
 // database ... 10%\r…"): a bare '\r' moves the cursor back to the start
 // of the line, so a terminal shows only the last state written before
-// the '\n'. Build output is folded the same way: foldRedraws keeps the
+// the '\n'. Output is folded the same way: FoldRedraws keeps the
 // last state of a line, and a "\r\n" line ending is an ordinary line
 // end. The states a terminal overwrites are not emitted.
 //
 // Meters drawn with plain newlines (wget's dot meter) are left alone:
-// every line is still emitted, and isProgressLine marks the ones that
+// every line is still emitted, and IsProgressLine marks the ones that
 // look like a meter so consumers can fold or hide them
-// (runtime.BuildEvent.Progress).
+// (runtime.BuildEvent.Progress, events.LifecycleOutputEvent.Progress).
 
-// foldRedraws returns the final state of one line of output (without
+// FoldRedraws returns the final state of one line of output (without
 // its '\n'): the last of its '\r'-separated states that is not blank.
 // Trailing '\r's are a line ending ("\r\n", or a redraw that wrote
 // nothing after it), not a redraw, and are dropped. A blank state
@@ -28,7 +28,7 @@ import (
 // meter off the line) does not replace the state before it, so wiping
 // a line does not lose what it last said. A line whose states are all
 // blank folds to its last state. The result aliases line.
-func foldRedraws(line []byte) []byte {
+func FoldRedraws(line []byte) []byte {
 	line = bytes.TrimRight(line, "\r")
 	rest := line
 	for {
@@ -46,22 +46,22 @@ func foldRedraws(line []byte) []byte {
 	return line[bytes.LastIndexByte(line, '\r')+1:]
 }
 
-// compactRedraws shortens an unterminated line (one with no '\n') to
-// the states foldRedraws can still need: the last one, and when that
+// CompactRedraws shortens an unterminated line (one with no '\n') to
+// the states FoldRedraws can still need: the last one, and when that
 // is blank, the last one that is not (more output may yet be appended
 // to the last state). A trailing '\r' is kept because it may yet turn
 // out to start a "\r\n" line ending. Applied to a tail each time it
 // grows, it keeps a meter that redraws without ever ending the line
 // from growing the buffer, or from being split into pieces at
-// maxLogLineBytes. foldRedraws of the result is foldRedraws of tail.
+// MaxLineBytes. FoldRedraws of the result is FoldRedraws of tail.
 // The result may alias tail.
 //
 // So that a blank state never pushes the state kept before it out
-// through the split at maxLogLineBytes, a blank state that would make
+// through the split at MaxLineBytes, a blank state that would make
 // the result longer than that is shortened from the front, by whole
 // spaces and escape sequences. Should text later be written after it,
 // the line's final state has fewer leading blanks than were written.
-func compactRedraws(tail []byte) []byte {
+func CompactRedraws(tail []byte) []byte {
 	body := bytes.TrimRight(tail, "\r")
 	end := len(body)
 	if end < len(tail) {
@@ -73,12 +73,12 @@ func compactRedraws(tail []byte) []byte {
 	if i < 0 || !mayBeBlank(body[i+1:]) {
 		return tail[i+1 : end]
 	}
-	prev := foldRedraws(body[:i])
+	prev := FoldRedraws(body[:i])
 	if isBlank(prev) {
 		return tail[i+1 : end]
 	}
 	last := tail[i+1 : end]
-	if room := maxLogLineBytes - len(prev) - 1; len(last) > room {
+	if room := MaxLineBytes - len(prev) - 1; len(last) > room {
 		last = dropBlankPrefix(last, len(last)-room)
 	}
 	out := make([]byte, 0, len(prev)+1+len(last))
@@ -165,14 +165,14 @@ func csiEnd(b []byte, i int) int {
 	return j + 1
 }
 
-// foldRedrawLines applies foldRedraws to each '\n'-separated line of s.
-func foldRedrawLines(s string) string {
+// FoldRedrawLines applies FoldRedraws to each '\n'-separated line of s.
+func FoldRedrawLines(s string) string {
 	if !strings.Contains(s, "\r") {
 		return s
 	}
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
-		lines[i] = string(foldRedraws([]byte(l)))
+		lines[i] = string(FoldRedraws([]byte(l)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -195,11 +195,11 @@ var wgetDotMeter = regexp.MustCompile(
 		`(?: +(?:\d+[dhms] ?)+)?` + // time left
 		` *$`)
 
-// isProgressLine reports whether line, a whole line of build output
-// after foldRedraws, looks like a line of a progress meter drawn with
+// IsProgressLine reports whether line, a whole line of command output
+// after FoldRedraws, looks like a line of a progress meter drawn with
 // plain newlines. It is deliberately conservative: a line it does not
 // recognize is ordinary output.
-func isProgressLine(line string) bool {
+func IsProgressLine(line string) bool {
 	return wgetDotMeter.MatchString(line)
 }
 
@@ -209,16 +209,16 @@ func isProgressLine(line string) bool {
 // growing past the line cap.
 const maxCSIParams = 32
 
-// splitsAtCap reports whether the unterminated line tail, as
-// compactRedraws leaves it, is to be emitted in pieces: its first
-// state is longer than maxLogLineBytes. Only the first state counts,
+// SplitsAtCap reports whether the unterminated line tail, as
+// CompactRedraws leaves it, is to be emitted in pieces: its first
+// state is longer than MaxLineBytes. Only the first state counts,
 // so a blank state after a kept one never sends the kept one out
-// early; compactRedraws keeps the blank state short enough that such
-// a tail stays within a few bytes of maxLogLineBytes.
-func splitsAtCap(tail []byte) bool {
+// early; CompactRedraws keeps the blank state short enough that such
+// a tail stays within a few bytes of MaxLineBytes.
+func SplitsAtCap(tail []byte) bool {
 	first := tail
 	if i := bytes.IndexByte(tail, '\r'); i >= 0 {
 		first = tail[:i]
 	}
-	return len(first) > maxLogLineBytes
+	return len(first) > MaxLineBytes
 }

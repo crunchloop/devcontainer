@@ -195,6 +195,7 @@ func (*Engine) Attach(ctx, WorkspaceID) (*Workspace, error)
 func (*Engine) Exec(ctx, *Workspace, ExecOptions) (ExecResult, error)
 func (*Engine) ExecByID(ctx, WorkspaceID, ExecOptions) (ExecResult, error)
 func (*Engine) RunLifecycle(ctx, *Workspace, LifecyclePhase) error
+func (*Engine) RunLifecycleWithOptions(ctx, *Workspace, LifecyclePhase, RunLifecycleOptions) error
 func (*Engine) Down(ctx, *Workspace, DownOptions) error
 ```
 
