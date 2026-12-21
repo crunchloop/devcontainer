@@ -40,15 +40,42 @@ var orderedPhases = []config.LifecyclePhase{
 //
 // Returns nil if the phase has no commands configured. Returns a
 // *LifecycleError if any hook exited non-zero.
+//
+// RunLifecycle emits no events; RunLifecycleWithOptions does.
 func (e *Engine) RunLifecycle(ctx context.Context, ws *Workspace, phase config.LifecyclePhase) error {
+	return e.RunLifecycleWithOptions(ctx, ws, phase, RunLifecycleOptions{})
+}
+
+// RunLifecycleOptions configures Engine.RunLifecycleWithOptions.
+type RunLifecycleOptions struct {
+	// Events optionally receives the phase's events, as Up sends them:
+	// LifecycleStartEvent and LifecycleCompletedEvent around each hook,
+	// LifecycleOutputEvent for each line the hook's commands write,
+	// LifecycleSkippedEvent when the phase's marker says it already
+	// ran, and a WarnEvent (events.WarnCodeEventsDropped) for events
+	// the channel was too full to take. Sends never block. See package
+	// events (experimental until v1.0.0).
+	//
+	// Ownership: the caller owns the channel. The engine only writes —
+	// it never closes the channel. The caller MUST NOT close it before
+	// RunLifecycleWithOptions returns.
+	Events chan<- events.Event
+}
+
+// RunLifecycleWithOptions is RunLifecycle with options: with
+// opts.Events set, it reports the phase's progress and its commands'
+// output as events.
+func (e *Engine) RunLifecycleWithOptions(ctx context.Context, ws *Workspace, phase config.LifecyclePhase, opts RunLifecycleOptions) error {
 	if err := ctxIfDone(ctx); err != nil {
 		return err
 	}
 	if ws == nil {
 		return fmt.Errorf("Engine.RunLifecycle: Workspace is required")
 	}
+	bus := newEventBus(e.emitter, opts.Events)
+	defer bus.Close()
 	cmds := lifecycleCommandsFor(ws.Config, phase)
-	return e.runPhase(ctx, ws, phase, cmds, nil)
+	return e.runPhase(ctx, ws, phase, cmds, bus)
 }
 
 // runAllLifecycle invokes every configured phase in spec order. initialize
@@ -104,15 +131,21 @@ func (e *Engine) runPhase(ctx context.Context, ws *Workspace, phase config.Lifec
 		for _, c := range cmds {
 			bus.Emit(events.LifecycleStartEvent{Phase: string(phase), Command: lifecycleCommandDisplay(c)})
 			start := time.Now()
-			if err := e.runInitialize(ctx, ws, c); err != nil {
-				bus.Emit(events.LifecycleCompletedEvent{
+			out := newHookOutput(bus, string(phase))
+			if err := e.runInitialize(ctx, ws, c, out); err != nil {
+				emitLifecycleCompleted(bus, events.LifecycleCompletedEvent{
 					Phase:      string(phase),
 					ExitCode:   exitCodeFromErr(err),
 					DurationMs: time.Since(start).Milliseconds(),
+					Dropped:    out.takeDropped(),
 				})
 				return err
 			}
-			bus.Emit(events.LifecycleCompletedEvent{Phase: string(phase), DurationMs: time.Since(start).Milliseconds()})
+			emitLifecycleCompleted(bus, events.LifecycleCompletedEvent{
+				Phase:      string(phase),
+				DurationMs: time.Since(start).Milliseconds(),
+				Dropped:    out.takeDropped(),
+			})
 		}
 		return nil
 	}
@@ -132,19 +165,22 @@ func (e *Engine) runPhase(ctx context.Context, ws *Workspace, phase config.Lifec
 	for _, c := range cmds {
 		bus.Emit(events.LifecycleStartEvent{Phase: string(phase), Command: lifecycleCommandDisplay(c)})
 		hookStart := time.Now()
-		exitCode, stdout, stderr, err := e.execLifecycleCommand(ctx, ws, c)
+		out := newHookOutput(bus, string(phase))
+		exitCode, stdout, stderr, err := e.execLifecycleCommand(ctx, ws, c, out)
 		if err != nil {
-			bus.Emit(events.LifecycleCompletedEvent{
+			emitLifecycleCompleted(bus, events.LifecycleCompletedEvent{
 				Phase:      string(phase),
 				ExitCode:   -1,
 				DurationMs: time.Since(hookStart).Milliseconds(),
+				Dropped:    out.takeDropped(),
 			})
 			return &LifecycleError{Phase: phase, Cause: err}
 		}
-		bus.Emit(events.LifecycleCompletedEvent{
+		emitLifecycleCompleted(bus, events.LifecycleCompletedEvent{
 			Phase:      string(phase),
 			ExitCode:   exitCode,
 			DurationMs: time.Since(hookStart).Milliseconds(),
+			Dropped:    out.takeDropped(),
 		})
 		if exitCode != 0 {
 			return &LifecycleError{Phase: phase, ExitCode: exitCode, Stdout: stdout, Stderr: stderr}
@@ -179,7 +215,10 @@ func (e *Engine) runPhase(ctx context.Context, ws *Workspace, phase config.Lifec
 // executor; for Parallel, named entries run concurrently and the
 // first non-zero exit aggregates per-name stderr (mirrors
 // execParallel for in-container hooks).
-func (e *Engine) runInitialize(ctx context.Context, ws *Workspace, cmd config.LifecycleCommand) error {
+//
+// The executor returns a command's output when it exits; it is then
+// passed to out line by line.
+func (e *Engine) runInitialize(ctx context.Context, ws *Workspace, cmd config.LifecycleCommand, out *hookOutput) error {
 	if e.opts.HostExecutor == nil {
 		return &LifecycleError{
 			Phase: config.LifecycleInitialize,
@@ -187,15 +226,15 @@ func (e *Engine) runInitialize(ctx context.Context, ws *Workspace, cmd config.Li
 		}
 	}
 	if cmd.Single != nil {
-		return e.runInitializeSingle(ctx, ws, *cmd.Single)
+		return e.runInitializeSingle(ctx, ws, *cmd.Single, out.command(""))
 	}
 	if len(cmd.Parallel) > 0 {
-		return e.runInitializeParallel(ctx, ws, cmd.Parallel)
+		return e.runInitializeParallel(ctx, ws, cmd.Parallel, out)
 	}
 	return nil
 }
 
-func (e *Engine) runInitializeSingle(ctx context.Context, ws *Workspace, c config.Command) error {
+func (e *Engine) runInitializeSingle(ctx context.Context, ws *Workspace, c config.Command, out *commandOutput) error {
 	hc := HostCommand{
 		Shell:      c.Shell,
 		Exec:       c.Exec,
@@ -205,6 +244,7 @@ func (e *Engine) runInitializeSingle(ctx context.Context, ws *Workspace, c confi
 	if err != nil {
 		return &LifecycleError{Phase: config.LifecycleInitialize, Cause: err}
 	}
+	out.replay(res.Stdout, res.Stderr)
 	if res.ExitCode != 0 {
 		return &LifecycleError{
 			Phase:    config.LifecycleInitialize,
@@ -216,7 +256,7 @@ func (e *Engine) runInitializeSingle(ctx context.Context, ws *Workspace, c confi
 	return nil
 }
 
-func (e *Engine) runInitializeParallel(ctx context.Context, ws *Workspace, parallel map[string]config.Command) error {
+func (e *Engine) runInitializeParallel(ctx context.Context, ws *Workspace, parallel map[string]config.Command, out *hookOutput) error {
 	names := make([]string, 0, len(parallel))
 	for k := range parallel {
 		names = append(names, k)
@@ -234,7 +274,7 @@ func (e *Engine) runInitializeParallel(ctx context.Context, ws *Workspace, paral
 	var wg sync.WaitGroup
 	for i, name := range names {
 		wg.Add(1)
-		go func(i int, c config.Command) {
+		go func(i int, c config.Command, out *commandOutput) {
 			defer wg.Done()
 			res, err := e.opts.HostExecutor.ExecHost(ctx, HostCommand{
 				Shell:      c.Shell,
@@ -245,8 +285,9 @@ func (e *Engine) runInitializeParallel(ctx context.Context, ws *Workspace, paral
 				results[i] = result{err: err}
 				return
 			}
+			out.replay(res.Stdout, res.Stderr)
 			results[i] = result{exit: res.ExitCode, stdout: res.Stdout, stderr: res.Stderr}
-		}(i, parallel[name])
+		}(i, parallel[name], out.command(name))
 	}
 	wg.Wait()
 
@@ -271,21 +312,33 @@ func (e *Engine) runInitializeParallel(ctx context.Context, ws *Workspace, paral
 // execLifecycleCommand routes a single LifecycleCommand through
 // Engine.Exec, supporting both Single (shell or exec) and Parallel
 // (named, run concurrently) forms. Returns aggregate exit code: 0 if
-// all succeeded, otherwise the first non-zero exit observed.
-func (e *Engine) execLifecycleCommand(ctx context.Context, ws *Workspace, cmd config.LifecycleCommand) (int, string, string, error) {
+// all succeeded, otherwise the first non-zero exit observed, and the
+// bounded tails of stdout and stderr. The output itself goes to out as
+// the commands write it.
+func (e *Engine) execLifecycleCommand(ctx context.Context, ws *Workspace, cmd config.LifecycleCommand, out *hookOutput) (int, string, string, error) {
 	if cmd.Single != nil {
-		return e.execCommand(ctx, ws, *cmd.Single)
+		co := out.command("")
+		exitCode, err := e.execCommand(ctx, ws, *cmd.Single, co)
+		if err != nil {
+			return 0, "", "", err
+		}
+		stdout, stderr := co.tails()
+		return exitCode, stdout, stderr, nil
 	}
 	if len(cmd.Parallel) > 0 {
-		return e.execParallel(ctx, ws, cmd.Parallel)
+		return e.execParallel(ctx, ws, cmd.Parallel, out)
 	}
 	return 0, "", "", nil
 }
 
-func (e *Engine) execCommand(ctx context.Context, ws *Workspace, c config.Command) (int, string, string, error) {
+// execCommand runs c, writing its output to out, and returns its exit
+// code.
+func (e *Engine) execCommand(ctx context.Context, ws *Workspace, c config.Command, out *commandOutput) (int, error) {
 	opts := ExecOptions{
 		WorkingDir: ws.Config.ContainerWorkspaceFolder,
 		User:       effectiveUser(ws.Config),
+		Stdout:     out.Stdout(),
+		Stderr:     out.Stderr(),
 	}
 	if c.Shell != "" {
 		opts.Cmd = []string{"sh", "-c", c.Shell}
@@ -293,16 +346,21 @@ func (e *Engine) execCommand(ctx context.Context, ws *Workspace, c config.Comman
 		opts.Cmd = c.Exec
 	}
 	res, err := e.Exec(ctx, ws, opts)
+	// A runtime that returns the output instead of writing it to the
+	// writers it was given still has it reported, once it exits.
+	out.replay(res.Stdout, res.Stderr)
+	out.flush()
 	if err != nil {
-		return 0, "", "", err
+		return 0, err
 	}
-	return res.ExitCode, res.Stdout, res.Stderr, nil
+	return res.ExitCode, nil
 }
 
 // execParallel runs every named command concurrently. Returns the first
 // non-zero exit code observed (deterministic by sorting names) and
-// concatenated stdout/stderr from all named commands.
-func (e *Engine) execParallel(ctx context.Context, ws *Workspace, parallel map[string]config.Command) (int, string, string, error) {
+// concatenated stdout/stderr tails from all named commands. Each
+// command's output goes to out under its name.
+func (e *Engine) execParallel(ctx context.Context, ws *Workspace, parallel map[string]config.Command, out *hookOutput) (int, string, string, error) {
 	names := make([]string, 0, len(parallel))
 	for k := range parallel {
 		names = append(names, k)
@@ -320,11 +378,15 @@ func (e *Engine) execParallel(ctx context.Context, ws *Workspace, parallel map[s
 	var wg sync.WaitGroup
 	for i, name := range names {
 		wg.Add(1)
-		go func(i int, name string, c config.Command) {
+		go func(i int, name string, c config.Command, co *commandOutput) {
 			defer wg.Done()
-			ec, out, errOut, err := e.execCommand(ctx, ws, c)
-			results[i] = res{name: name, exitCode: ec, stdout: out, stderr: errOut, err: err}
-		}(i, name, parallel[name])
+			ec, err := e.execCommand(ctx, ws, c, co)
+			r := res{name: name, exitCode: ec, err: err}
+			if err == nil {
+				r.stdout, r.stderr = co.tails()
+			}
+			results[i] = r
+		}(i, name, parallel[name], out.command(name))
 	}
 	wg.Wait()
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/crunchloop/devcontainer/internal/linebuf"
 	"github.com/crunchloop/devcontainer/runtime"
 )
 
@@ -186,54 +187,18 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 }
 
 // streamComposeOutput reads r until it fails or ends and sends each
-// line as a BuildEventLog, folded to its final state (foldRedraws) and
-// flagged when it looks like a progress meter. Lines are capped at
-// maxLogLineBytes, as BuildKit output is: a longer line, or an
-// unterminated tail that grows past the cap, goes out in pieces. The
-// tail is compacted to its latest redraw as it grows, and sent at the
-// end.
+// line as a BuildEventLog, folded to its final state and flagged when
+// it looks like a progress meter (see linebuf.Splitter). Lines are
+// capped at maxLogLineBytes, as BuildKit output is: a longer line, or
+// an unterminated tail that grows past the cap, goes out in pieces.
+// The tail is compacted to its latest redraw as it grows, and sent at
+// the end.
 func streamComposeOutput(r io.Reader, out *buildEventSender) {
-	buf := make([]byte, 0, 4096)
-	tmp := make([]byte, 1024)
-	for {
-		n, rerr := r.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-			for {
-				nl := bytes.IndexByte(buf, '\n')
-				if nl < 0 {
-					break
-				}
-				emitComposeLine(out, buf[:nl])
-				buf = buf[nl+1:]
-			}
-			buf = compactRedraws(buf)
-			for splitsAtCap(buf) {
-				cut := lineCut(buf, maxLogLineBytes)
-				emitComposeLine(out, buf[:cut])
-				buf = buf[cut:]
-			}
-		}
-		if rerr != nil {
-			break
-		}
-	}
-	emitComposeLine(out, buf)
-}
-
-// emitComposeLine sends one line of compose output, folded to its
-// final state and split at maxLogLineBytes. Empty lines are dropped.
-func emitComposeLine(out *buildEventSender, line []byte) {
-	line = foldRedraws(line)
-	for len(line) > 0 {
-		cut := len(line)
-		if cut > maxLogLineBytes {
-			cut = lineCut(line, maxLogLineBytes)
-		}
-		msg := string(line[:cut])
-		line = line[cut:]
-		out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: msg, Progress: isProgressLine(msg)})
-	}
+	lines := linebuf.NewSplitter(func(line string, progress bool) {
+		out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: line, Progress: progress})
+	})
+	_, _ = io.Copy(lines, r)
+	lines.Flush()
 }
 
 func composeFailedFromExitErr(args []string, err error, stderr *bytes.Buffer) error {

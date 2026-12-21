@@ -22,6 +22,7 @@ import (
 	"github.com/moby/moby/api/types/build"
 	"github.com/moby/moby/client"
 
+	"github.com/crunchloop/devcontainer/internal/linebuf"
 	"github.com/crunchloop/devcontainer/runtime"
 )
 
@@ -168,11 +169,11 @@ func streamBuildOutput(ctx context.Context, body io.ReadCloser, out *buildEventS
 		if msg.Error != "" {
 			return fmt.Errorf("build failed: %s", msg.Error)
 		}
-		if line := strings.TrimRight(foldRedrawLines(msg.Stream), "\n"); line != "" {
+		if line := strings.TrimRight(linebuf.FoldRedrawLines(msg.Stream), "\n"); line != "" {
 			out.send(runtime.BuildEvent{
 				Kind:     runtime.BuildEventLog,
 				Message:  line,
-				Progress: !strings.Contains(line, "\n") && isProgressLine(line),
+				Progress: !strings.Contains(line, "\n") && linebuf.IsProgressLine(line),
 			})
 		}
 		if msg.Status != "" {

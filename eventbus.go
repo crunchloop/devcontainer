@@ -55,10 +55,20 @@ func (b *eventBus) Emit(ev events.Event) {
 	}
 }
 
+// listening reports whether the bus has a caller channel to send to.
+func (b *eventBus) listening() bool {
+	return b != nil && b.out != nil
+}
+
 // send stamps ev and sends it to out without blocking, first sending
 // the report of earlier drops if one is owed and there is room for both.
-// It reports whether ev was sent; a drop of ev is not counted here.
+// It reports whether ev was sent; a drop of ev is not counted here. On
+// a bus that is not listening it sends nothing and reports true:
+// nothing was lost.
 func (b *eventBus) send(ev events.Event) bool {
+	if !b.listening() {
+		return true
+	}
 	b.sendMu.Lock()
 	defer b.sendMu.Unlock()
 	return b.sendLocked(ev)
@@ -80,7 +90,7 @@ func (b *eventBus) sendLocked(ev events.Event) bool {
 // addLost counts n dropped events. They are reported ahead of the next
 // event that fits, or by Close.
 func (b *eventBus) addLost(n int) {
-	if n <= 0 {
+	if n <= 0 || !b.listening() {
 		return
 	}
 	b.sendMu.Lock()

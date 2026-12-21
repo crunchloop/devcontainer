@@ -56,6 +56,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies to BuildKit output and to the stdout that `ComposeUp` streams;
   compose stdout lines are now capped at 16 KiB too. Classic builder
   output is folded within each message the daemon sends.
+- **lifecycle** — Lifecycle commands' output is streamed as
+  `events.LifecycleOutputEvent`s, line by line, whether the command
+  succeeds or fails. Each event carries the phase, the stream and, for
+  the object form of a command, the new `Name` of the command that
+  wrote it. Lines are split as build output is: partial writes are
+  joined, lines are capped at 16 KiB, carriage-return redraws are
+  folded and the new `Progress` field flags progress-meter lines.
+  `initializeCommand` output is reported when the host command exits.
+  `events.LifecycleCompletedEvent.Dropped` counts the output events the
+  caller's channel had no room for.
+- **lifecycle** — `Engine.RunLifecycleWithOptions` takes
+  `RunLifecycleOptions.Events`, so a phase run on its own emits the
+  same start, output, skipped and completed events as `Up`.
+  `RunLifecycle` is unchanged and still emits none.
+
+### Changed
+
+- **lifecycle** — `LifecycleError.Stdout` and `Stderr` of an in-container
+  command keep at most the last 64 KiB of each stream, starting at a
+  line start when one is near; they held all of it. The whole output
+  reaches an events consumer as `events.LifecycleOutputEvent`s.
+  `initializeCommand` errors keep what the `HostExecutor` returned.
 
 ### Fixed
 

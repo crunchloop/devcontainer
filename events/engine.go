@@ -6,9 +6,9 @@ const TypeWarn = "engine.warn"
 // caller's channel did not receive because it was full. The engine
 // never blocks on send, so a consumer that falls behind loses events;
 // this warning says how many (in Dropped) where no BuildCompletedEvent
-// reported them already. The warning is sent ahead of the next event
-// that fits, or when the operation ends, so a later drop does not hide
-// it.
+// or LifecycleCompletedEvent reported them already. The warning is sent
+// ahead of the next event that fits, or when the operation ends, so a
+// later drop does not hide it.
 const WarnCodeEventsDropped = "events_dropped"
 
 // WarnEvent is the catch-all surface for engine-level diagnostics that

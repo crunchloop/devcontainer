@@ -65,10 +65,18 @@ func printEvent(w io.Writer, ev events.Event, level logLevel) {
 		outf(w, "[lifecycle] %s starting\n", e.Phase)
 	case events.LifecycleOutputEvent:
 		if level >= levelDebug {
-			outf(w, "[%s] %s", e.Phase, e.Line)
+			if e.Name != "" {
+				outf(w, "[%s %s] %s\n", e.Phase, e.Name, e.Line)
+			} else {
+				outf(w, "[%s] %s\n", e.Phase, e.Line)
+			}
 		}
 	case events.LifecycleCompletedEvent:
-		outf(w, "[lifecycle] %s done\n", e.Phase)
+		if e.Dropped > 0 {
+			outf(w, "[lifecycle] %s done (%d events dropped)\n", e.Phase, e.Dropped)
+		} else {
+			outf(w, "[lifecycle] %s done\n", e.Phase)
+		}
 	case events.LifecycleSkippedEvent:
 		outf(w, "[lifecycle] %s skipped: %s\n", e.Phase, e.Reason)
 	case events.BuildStartEvent:
