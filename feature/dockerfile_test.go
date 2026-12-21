@@ -2,6 +2,7 @@ package feature
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -417,6 +418,98 @@ func TestDockerfileLiteral(t *testing.T) {
 	} {
 		if got := dockerfileLiteral(in); got != want {
 			t.Errorf("dockerfileLiteral(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestGenerateBuildContext_BuiltinEnvNamesUsers(t *testing.T) {
+	cases := []struct {
+		name                     string
+		remoteUser, containerUsr string
+		want                     string
+	}{
+		{"both", "vscode", "app", "_CONTAINER_USER='app'\n_REMOTE_USER='vscode'\n"},
+		{"remote defaults to container", "", "app", "_CONTAINER_USER='app'\n_REMOTE_USER='app'\n"},
+		{"neither is root", "", "", "_CONTAINER_USER='root'\n_REMOTE_USER='root'\n"},
+		{"remote only", "vscode", "", "_CONTAINER_USER='root'\n_REMOTE_USER='vscode'\n"},
+		{"quoted", "it's", "", `_CONTAINER_USER='root'` + "\n" + `_REMOTE_USER='it'\''s'` + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			plan := BuildPlan{
+				BaseImage:     "alpine:3.20",
+				RemoteUser:    tc.remoteUser,
+				ContainerUser: tc.containerUsr,
+				Features:      []config.ResolvedFeature{fixtureFeature(t, "git", "1.0")},
+			}
+			if err := GenerateBuildContext(plan, dst); err != nil {
+				t.Fatalf("GenerateBuildContext: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(dst, "build-context", "builtin.env"))
+			if err != nil {
+				t.Fatalf("builtin.env: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("builtin.env = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGenerateBuildContext_HomesAreTheUsers(t *testing.T) {
+	dst := t.TempDir()
+	plan := BuildPlan{
+		BaseImage:  "alpine:3.20",
+		RemoteUser: "vscode",
+		Features:   []config.ResolvedFeature{fixtureFeature(t, "git", "1.0")},
+	}
+	if err := GenerateBuildContext(plan, dst); err != nil {
+		t.Fatalf("GenerateBuildContext: %v", err)
+	}
+	df, err := os.ReadFile(filepath.Join(dst, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("Dockerfile: %v", err)
+	}
+	for _, want := range []string{
+		"RUN . /tmp/dc-features/builtin.env && \\\n",
+		`_CONTAINER_USER_HOME=$( (getent passwd "$_CONTAINER_USER"`,
+		`_REMOTE_USER_HOME=$( (getent passwd "$_REMOTE_USER"`,
+	} {
+		if !strings.Contains(string(df), want) {
+			t.Errorf("Dockerfile missing %q:\n%s", want, df)
+		}
+	}
+	// The homes are not the build's own user (root): that was the bug.
+	if strings.Contains(string(df), "whoami") || strings.Contains(string(df), "getent passwd root") {
+		t.Errorf("Dockerfile still looks up the build user's home:\n%s", df)
+	}
+}
+
+// TestPasswdHome_RunsInSh runs the home lookup the Dockerfile emits in a
+// real POSIX shell against a passwd file: "$((" once parsed as arithmetic.
+func TestPasswdHome_RunsInSh(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	passwd := filepath.Join(dir, "passwd")
+	if err := os.WriteFile(passwd, []byte("root:x:0:0:root:/root:/bin/sh\nvscode:x:1000:1000::/home/vscode:/bin/bash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// getent reads the host's database, so the fallback is exercised by
+	// shadowing getent with a command that fails.
+	cmd := strings.ReplaceAll(passwdHome("$U"), "/etc/passwd", passwd)
+	script := "getent() { return 2; }; echo \"H=$(" + cmd + ")\""
+	for user, want := range map[string]string{"vscode": "H=/home/vscode", "root": "H=/root", "nobody-here": "H="} {
+		c := exec.Command("sh", "-c", script)
+		c.Env = append(os.Environ(), "U="+user)
+		got, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: sh: %v: %s", user, err, got)
+		}
+		if strings.TrimSpace(string(got)) != want {
+			t.Errorf("%s: got %q, want %q", user, strings.TrimSpace(string(got)), want)
 		}
 	}
 }

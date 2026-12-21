@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **feature** — feature install scripts get `_REMOTE_USER` and
+  `_CONTAINER_USER`, as the dev container spec requires. Scripts that
+  check them (azure-cli's, common-utils') stopped with "Feature script
+  must be executed by a tool that implements the dev container
+  specification". `_REMOTE_USER_HOME` and `_CONTAINER_USER_HOME` are now
+  those users' homes; before, both were root's. `containerUser` defaults
+  to root and `remoteUser` to `containerUser`.
 - **compose** — a service volume's `bind.propagation` is no longer
   dropped: the native orchestrator passes it to the container, and the
   shell-out backend's run override keeps it on the volumes it rewrites.

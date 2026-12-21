@@ -98,6 +98,10 @@ func GenerateBuildContext(plan BuildPlan, dst string) error {
 		}
 	}
 
+	if err := os.WriteFile(filepath.Join(bc, "builtin.env"), builtinUserEnv(plan), 0o644); err != nil {
+		return err
+	}
+
 	df, err := generateDockerfile(plan)
 	if err != nil {
 		return err
@@ -113,7 +117,7 @@ func GenerateBuildContext(plan BuildPlan, dst string) error {
 //	USER root
 //	COPY ./build-context/ /tmp/dc-features/
 //	RUN chmod -R 0755 /tmp/dc-features
-//	RUN echo "_CONTAINER_USER_HOME=..." >> /tmp/dc-features/builtin.env && ...
+//	RUN . /tmp/dc-features/builtin.env && echo "_CONTAINER_USER_HOME=..." >> ...
 //	# per-feature: optional ENV + RUN cd /tmp/dc-features/<i> && ./run.sh
 //	LABEL devcontainer.metadata='[...]'
 //	ARG _DEV_CONTAINERS_IMAGE_USER=root
@@ -133,8 +137,14 @@ func generateDockerfile(plan BuildPlan) (string, error) {
 	b.WriteString("COPY ./build-context/ /tmp/dc-features/\n")
 	b.WriteString("RUN chmod -R 0755 /tmp/dc-features\n\n")
 
-	b.WriteString("RUN echo \"_CONTAINER_USER_HOME=$(getent passwd root | cut -d: -f6)\" >> /tmp/dc-features/builtin.env && \\\n")
-	b.WriteString("    echo \"_REMOTE_USER_HOME=$(getent passwd $(whoami) | cut -d: -f6)\" >> /tmp/dc-features/builtin.env\n\n")
+	// builtin.env arrives with _CONTAINER_USER and _REMOTE_USER (see
+	// builtinUserEnv); the homes are the image's own, looked up for those
+	// users. getent is missing on some minimal images, so /etc/passwd is
+	// read directly as a fallback. A user that does not exist yet (a
+	// feature such as common-utils creates it) gets an empty home.
+	b.WriteString("RUN . /tmp/dc-features/builtin.env && \\\n")
+	b.WriteString("    echo \"_CONTAINER_USER_HOME=$(" + passwdHome("$_CONTAINER_USER") + ")\" >> /tmp/dc-features/builtin.env && \\\n")
+	b.WriteString("    echo \"_REMOTE_USER_HOME=$(" + passwdHome("$_REMOTE_USER") + ")\" >> /tmp/dc-features/builtin.env\n\n")
 
 	for i, f := range plan.Features {
 		if f.AlreadyInstalled {
@@ -170,6 +180,40 @@ func generateDockerfile(plan BuildPlan) (string, error) {
 	b.WriteString("USER $_DEV_CONTAINERS_IMAGE_USER\n")
 
 	return b.String(), nil
+}
+
+// featureUsers returns the users a feature's install script is told
+// about, as the dev container spec defines them: containerUser, or root
+// when the configuration names none (the generated build runs as root),
+// and remoteUser, which defaults to containerUser.
+func featureUsers(plan BuildPlan) (containerUser, remoteUser string) {
+	containerUser = plan.ContainerUser
+	if containerUser == "" {
+		containerUser = "root"
+	}
+	remoteUser = plan.RemoteUser
+	if remoteUser == "" {
+		remoteUser = containerUser
+	}
+	return containerUser, remoteUser
+}
+
+// builtinUserEnv is the start of the features' builtin.env:
+// _CONTAINER_USER and _REMOTE_USER, which install scripts such as
+// azure-cli's and common-utils' require. The values come from the
+// configuration, so they are shell-quoted: run.sh sources the file.
+func builtinUserEnv(plan BuildPlan) []byte {
+	containerUser, remoteUser := featureUsers(plan)
+	return []byte("_CONTAINER_USER=" + shellSingleQuote(containerUser) + "\n" +
+		"_REMOTE_USER=" + shellSingleQuote(remoteUser) + "\n")
+}
+
+// passwdHome is a shell command printing the home directory of the
+// user named by the shell variable userVar (e.g. "$_REMOTE_USER"). It
+// starts with a space: inside "$(...)", "$((" would be read as
+// arithmetic expansion.
+func passwdHome(userVar string) string {
+	return ` (getent passwd "` + userVar + `" 2>/dev/null || awk -F: -v u="` + userVar + `" '$1==u' /etc/passwd) | head -n1 | cut -d: -f6`
 }
 
 func sortedStrings(m map[string]string) []string {
