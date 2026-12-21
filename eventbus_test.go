@@ -1,6 +1,7 @@
 package devcontainer
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 		Stream:     "stderr",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{})
+	}, src, time.Time{}, "")
 	want := events.BuildLogEvent{
 		Source:     src,
 		Stream:     "stderr",
@@ -121,7 +122,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 	}
 
 	// No stream (classic builder, compose, pulls): stdout, as before.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{})
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{}, "")
 	if want := (events.BuildLogEvent{Source: src, Stream: "stdout", Line: "Step 1/2"}); got != want {
 		t.Errorf("log event = %+v, want %+v", got, want)
 	}
@@ -136,7 +137,7 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 		LayerID:    "sha256:aaa",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{})
+	}, src, time.Time{}, "")
 	want := events.BuildLayerEvent{
 		Source:     src,
 		LayerID:    "sha256:aaa",
@@ -149,8 +150,103 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 	}
 
 	// Pull progress carries no vertex.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{})
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{}, "")
 	if want := (events.BuildLayerEvent{Source: events.BuildSourceImage, LayerID: "abc", Status: "Downloading"}); got != want {
 		t.Errorf("pull event = %+v, want %+v", got, want)
+	}
+}
+
+// TestFeatureBuildChan_NamesFeatureSteps: in the feature build, log and
+// layer events of a step that installs a feature carry the feature's ID;
+// other steps' events, and a later build on the same bus, carry none.
+// The feature build's events still buffered when the next build starts
+// keep its source and feature, and all events stay in send order.
+func TestFeatureBuildChan_NamesFeatureSteps(t *testing.T) {
+	out := make(chan events.Event, 32)
+	bus := newEventBus(events.NewEmitter(nil), out)
+
+	const (
+		installStep = "[devcontainer_target 4/6] RUN cd /tmp/dc-features/0 && chmod +x ./run.sh && ./run.sh"
+		otherStep   = "[devcontainer_target 2/6] RUN chmod -R 0755 /tmp/dc-features"
+		feature     = "ghcr.io/example/features/tool:1"
+	)
+	// The translator blocks in its first stepFeature call until release
+	// is closed, so the feature build's events are still buffered when
+	// the next build starts.
+	release := make(chan struct{})
+	stepFeature := func(name string) string {
+		<-release
+		if name == installStep {
+			return feature
+		}
+		return ""
+	}
+
+	ch := bus.FeatureBuildChan(stepFeature)
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "START " + installStep, LayerID: "sha256:inst", Vertex: "sha256:inst", VertexName: installStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "installing tool", Stream: "stdout", Vertex: "sha256:inst", VertexName: installStep}
+	// A line of the same vertex that came without its name.
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "unnamed install line", Vertex: "sha256:inst"}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "DONE " + otherStep, LayerID: "sha256:other", Vertex: "sha256:other", VertexName: otherStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "no vertex"}
+
+	// A later build on the same bus maps no steps, even one named alike.
+	df := bus.BuildChan(events.BuildSourceDockerfile)
+	df <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "same name", Vertex: "sha256:df", VertexName: installStep}
+	close(release)
+	bus.Close()
+	close(out)
+
+	type tag struct {
+		source  events.BuildSource
+		feature string
+	}
+	var order []string
+	got := map[string]tag{} // Line or Status -> tag
+	for ev := range out {
+		switch e := ev.(type) {
+		case events.BuildLogEvent:
+			got[e.Line] = tag{e.Source, e.Feature}
+			order = append(order, e.Line)
+		case events.BuildLayerEvent:
+			got[e.Status] = tag{e.Source, e.Feature}
+			order = append(order, e.Status)
+		}
+	}
+	fb := events.BuildSourceFeatures
+	wantOrder := []string{"START " + installStep, "installing tool", "unnamed install line", "DONE " + otherStep, "no vertex", "same name"}
+	for key, want := range map[string]tag{
+		"START " + installStep: {fb, feature},
+		"installing tool":      {fb, feature},
+		"unnamed install line": {fb, feature},
+		"DONE " + otherStep:    {fb, ""},
+		"no vertex":            {fb, ""},
+		"same name":            {events.BuildSourceDockerfile, ""},
+	} {
+		g, ok := got[key]
+		if !ok {
+			t.Errorf("no event %q", key)
+			continue
+		}
+		if g != want {
+			t.Errorf("event %q: Source, Feature = %q, %q; want %q, %q", key, g.source, g.feature, want.source, want.feature)
+		}
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Errorf("events emitted in order %q, want %q", order, wantOrder)
+	}
+}
+
+// TestBuildChan_AfterClose: a closed bus hands out no channel, so a late
+// build doesn't send on the closed one.
+func TestBuildChan_AfterClose(t *testing.T) {
+	out := make(chan events.Event, 4)
+	bus := newEventBus(events.NewEmitter(nil), out)
+	if bus.BuildChan(events.BuildSourceImage) == nil {
+		t.Fatal("BuildChan = nil before Close")
+	}
+	bus.Close()
+	if ch := bus.BuildChan(events.BuildSourceImage); ch != nil {
+		t.Errorf("BuildChan after Close = %v, want nil", ch)
 	}
 }

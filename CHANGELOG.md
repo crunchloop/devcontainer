@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when stages run in parallel; `runtime.BuildEvent` gains `Stream`,
   `Vertex` and `VertexName` to carry them. Classic builder output and
   image pulls leave them empty.
+- **events** — Feature install steps say which feature they install.
+  In a BuildKit feature build, `events.BuildLogEvent` and
+  `events.BuildLayerEvent` of a step that installs a feature carry
+  `Feature`: its ID as written in `devcontainer.json` (e.g.
+  `ghcr.io/devcontainers/features/go:1`), or in the `dependsOn` that
+  pulled it in. Every other step, and classic builder output, leaves it
+  empty.
+  `feature.BuildPlan.StepFeature` maps a BuildKit step name of the
+  generated Dockerfile to that ID.
 
 ### Fixed
 
@@ -33,6 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are split), and at most 64 unterminated lines are held at once.
   stderr output is reported with `Stream: "stderr"`; it was always
   `"stdout"`.
+- **events** — A build's last events keep their build's `Source`.
+  Build events were tagged with a source when they were translated,
+  not when they were sent, so events of one build still buffered when
+  the next build started were reported with the next build's source.
+  Starting a build now queues its source behind the events already
+  sent, so each build event keeps its build, and build events stay in
+  the order the runtime sent them.
 
 - **feature** — feature install scripts get `_REMOTE_USER` and
   `_CONTAINER_USER`, as the dev container spec requires. Scripts that

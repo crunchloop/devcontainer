@@ -163,7 +163,7 @@ func generateDockerfile(plan BuildPlan) (string, error) {
 			}
 			b.WriteString("\n")
 		}
-		fmt.Fprintf(&b, "RUN cd /tmp/dc-features/%d && chmod +x ./run.sh && ./run.sh\n\n", i)
+		b.WriteString("RUN " + installCommand(i) + "\n\n")
 	}
 
 	label, err := buildMetadataLabel(plan)
@@ -180,6 +180,50 @@ func generateDockerfile(plan BuildPlan) (string, error) {
 	b.WriteString("USER $_DEV_CONTAINERS_IMAGE_USER\n")
 
 	return b.String(), nil
+}
+
+// installCommand is the RUN command that installs the feature at
+// index i of BuildPlan.Features. StepFeature recognizes steps by it.
+func installCommand(i int) string {
+	return "cd /tmp/dc-features/" + strconv.Itoa(i) + " && chmod +x ./run.sh && ./run.sh"
+}
+
+// StepFeature returns the feature installed by the BuildKit step named
+// stepName, in a build of the Dockerfile GenerateBuildContext wrote for
+// p. The feature is given by its Ref: its ID as written in
+// devcontainer.json (or in the dependsOn that pulled it in), e.g.
+// "ghcr.io/devcontainers/features/go:1". It returns "" for any other
+// step.
+//
+// BuildKit names a Dockerfile step after its instruction, prefixed with
+// the stage and step number: "[devcontainer_target 5/9] RUN cd
+// /tmp/dc-features/0 && chmod +x ./run.sh && ./run.sh". The prefix is
+// optional here; the instruction must be the install command exactly,
+// so no other step matches.
+func (p BuildPlan) StepFeature(stepName string) string {
+	if strings.HasPrefix(stepName, "[") {
+		end := strings.Index(stepName, "] ")
+		if end < 0 {
+			return ""
+		}
+		stepName = stepName[end+2:]
+	}
+	rest, ok := strings.CutPrefix(stepName, "RUN cd /tmp/dc-features/")
+	if !ok {
+		return ""
+	}
+	idx, _, ok := strings.Cut(rest, " ")
+	if !ok {
+		return ""
+	}
+	i, err := strconv.Atoi(idx)
+	if err != nil || i < 0 || i >= len(p.Features) || p.Features[i].AlreadyInstalled {
+		return ""
+	}
+	if stepName != "RUN "+installCommand(i) {
+		return ""
+	}
+	return p.Features[i].Ref
 }
 
 // featureUsers returns the users a feature's install script is told

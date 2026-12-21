@@ -37,6 +37,12 @@ func (BuildStartEvent) EventType() string { return TypeBuildStart }
 // BuildLayerEvents, so lines can be joined to steps even when steps run
 // in parallel. Both are empty for output not attributed to a BuildKit
 // vertex (classic builder output, image pulls).
+//
+// Feature is set when the step installs a Dev Container feature (in a
+// BuildKit build with Source BuildSourceFeatures): the feature's ID as
+// written in devcontainer.json, e.g. "ghcr.io/devcontainers/features/go:1",
+// or in the dependsOn that pulled it in. It is empty for every other step,
+// and for output without a BuildKit vertex (classic builder).
 type BuildLogEvent struct {
 	Base
 	Source     BuildSource
@@ -44,6 +50,7 @@ type BuildLogEvent struct {
 	Line       string
 	Vertex     string
 	VertexName string
+	Feature    string
 }
 
 func (BuildLogEvent) EventType() string { return TypeBuildLog }
@@ -53,7 +60,8 @@ func (BuildLogEvent) EventType() string { return TypeBuildLog }
 //
 // For BuildKit step transitions, Vertex and VertexName are the step's
 // vertex digest and name, as on BuildLogEvent. Both are empty for image
-// pulls and classic builder output.
+// pulls and classic builder output. Feature names the Dev Container
+// feature the step installs, as on BuildLogEvent.
 type BuildLayerEvent struct {
 	Base
 	Source     BuildSource
@@ -61,6 +69,7 @@ type BuildLayerEvent struct {
 	Status     string
 	Vertex     string
 	VertexName string
+	Feature    string
 }
 
 func (BuildLayerEvent) EventType() string { return TypeBuildLayer }
