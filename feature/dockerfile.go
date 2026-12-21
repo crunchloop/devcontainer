@@ -36,6 +36,13 @@ type BuildPlan struct {
 	// across rebuilds — a feature installed two builds ago stays
 	// recorded even if today's build only layers a new one.
 	BaseImageMetadata []config.FeatureMetadata
+
+	// ComposeServiceUser is the compose primary service's `user:`, empty
+	// outside compose. ImageUser is the base image's own USER
+	// (Config.User). Both only feed the users feature install scripts
+	// are told about (see featureUsers), not the final image's USER.
+	ComposeServiceUser string
+	ImageUser          string
 }
 
 // HasWork reports whether plan has any features that still need
@@ -183,19 +190,39 @@ func generateDockerfile(plan BuildPlan) (string, error) {
 }
 
 // featureUsers returns the users a feature's install script is told
-// about, as the dev container spec defines them: containerUser, or root
-// when the configuration names none (the generated build runs as root),
-// and remoteUser, which defaults to containerUser.
+// about, resolved as the reference CLI's findContainerUsers does. The
+// metadata chain is the base image's devcontainer.metadata entries
+// followed by devcontainer.json's own, and the last entry naming a user
+// wins:
+//
+//	containerUser = chain's containerUser || compose service user || image USER || root
+//	remoteUser    = chain's remoteUser || containerUser
+//
+// A "user:group" value is reduced to its user part.
 func featureUsers(plan BuildPlan) (containerUser, remoteUser string) {
-	containerUser = plan.ContainerUser
-	if containerUser == "" {
-		containerUser = "root"
+	chainContainer, chainRemote := plan.ContainerUser, plan.RemoteUser
+	for i := len(plan.BaseImageMetadata) - 1; i >= 0; i-- {
+		m := plan.BaseImageMetadata[i]
+		if chainContainer == "" {
+			chainContainer = m.ContainerUser
+		}
+		if chainRemote == "" {
+			chainRemote = m.RemoteUser
+		}
 	}
-	remoteUser = plan.RemoteUser
-	if remoteUser == "" {
-		remoteUser = containerUser
-	}
+	containerUser = firstUser(chainContainer, plan.ComposeServiceUser, plan.ImageUser, "root")
+	remoteUser = firstUser(chainRemote, containerUser)
 	return containerUser, remoteUser
+}
+
+// firstUser returns the user part of the first candidate that has one.
+func firstUser(candidates ...string) string {
+	for _, c := range candidates {
+		if u, _, _ := strings.Cut(c, ":"); u != "" {
+			return u
+		}
+	}
+	return ""
 }
 
 // builtinUserEnv is the start of the features' builtin.env:
@@ -209,11 +236,13 @@ func builtinUserEnv(plan BuildPlan) []byte {
 }
 
 // passwdHome is a shell command printing the home directory of the
-// user named by the shell variable userVar (e.g. "$_REMOTE_USER"). It
-// starts with a space: inside "$(...)", "$((" would be read as
+// user named by the shell variable userVar (e.g. "$_REMOTE_USER"): a
+// name, or a numeric uid, which an image's USER may be. getent accepts
+// either; the /etc/passwd fallback matches the name or the uid field.
+// It starts with a space: inside "$(...)", "$((" would be read as
 // arithmetic expansion.
 func passwdHome(userVar string) string {
-	return ` (getent passwd "` + userVar + `" 2>/dev/null || awk -F: -v u="` + userVar + `" '$1==u' /etc/passwd) | head -n1 | cut -d: -f6`
+	return ` (getent passwd "` + userVar + `" 2>/dev/null || awk -F: -v u="` + userVar + `" '$1==u || $3==u' /etc/passwd) | head -n1 | cut -d: -f6`
 }
 
 func sortedStrings(m map[string]string) []string {
