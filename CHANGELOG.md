@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are split), and at most 64 unterminated lines are held at once.
   stderr output is reported with `Stream: "stderr"`; it was always
   `"stdout"`.
+- **events** — A build's last events keep their build's `Source`.
+  Build events were tagged with a source when they were translated,
+  not when they were sent, so events of one build still buffered when
+  the next build started were reported with the next build's source.
+  Each build now has its own event channel.
 
 - **feature** — feature install scripts get `_REMOTE_USER` and
   `_CONTAINER_USER`, as the dev container spec requires. Scripts that

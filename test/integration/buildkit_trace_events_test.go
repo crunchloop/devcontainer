@@ -219,36 +219,42 @@ func TestBuildKit_FeatureStepEventsNameFeature(t *testing.T) {
 	}
 	defer func() { _ = eng.Down(context.Background(), wsObj, devcontainer.DownOptions{Remove: true}) }()
 
-	var markerLine *events.BuildLogEvent
-	for i := range logs {
-		if logs[i].Line == marker {
-			markerLine = &logs[i]
-			break
-		}
-	}
-	if markerLine == nil {
-		t.Fatalf("install script output %q missing from %d feature build log events", marker, len(logs))
-	}
-	if markerLine.Feature != featureID {
-		t.Errorf("install step log line: Feature = %q, want %q (VertexName %q)", markerLine.Feature, featureID, markerLine.VertexName)
-	}
-
-	var installLayers, otherLayers int
+	// The runtime drops build events when the bus falls behind, so the
+	// install step is found by its name on whichever events arrived, and
+	// every event checked is checked whole.
+	const installStep = "RUN cd /tmp/dc-features/0 && chmod +x ./run.sh && ./run.sh"
+	var installVertex string
+	var otherSteps int
 	for _, l := range layers {
 		switch {
-		case l.Vertex == markerLine.Vertex:
-			installLayers++
+		case strings.HasSuffix(l.VertexName, "] "+installStep):
+			installVertex = l.Vertex
 			if l.Feature != featureID {
 				t.Errorf("install step layer event %q: Feature = %q, want %q", l.Status, l.Feature, featureID)
 			}
 		case l.Vertex != "":
-			otherLayers++
+			otherSteps++
 			if l.Feature != "" {
 				t.Errorf("step %q: Feature = %q, want none", l.VertexName, l.Feature)
 			}
 		}
 	}
-	if installLayers == 0 || otherLayers == 0 {
-		t.Errorf("feature build layer events: %d for the install step, %d for other steps; want both > 0", installLayers, otherLayers)
+	if installVertex == "" || otherSteps == 0 {
+		t.Fatalf("feature build layer events: install step seen = %v, %d for other steps; want both", installVertex != "", otherSteps)
+	}
+
+	var sawMarker bool
+	for _, l := range logs {
+		if l.Vertex == installVertex {
+			if l.Feature != featureID {
+				t.Errorf("install step log line %q: Feature = %q, want %q", l.Line, l.Feature, featureID)
+			}
+			sawMarker = sawMarker || l.Line == marker
+		} else if l.Feature != "" {
+			t.Errorf("log line %q of step %q: Feature = %q, want none", l.Line, l.VertexName, l.Feature)
+		}
+	}
+	if !sawMarker {
+		t.Logf("install script output %q not among %d feature build log events (dropped?)", marker, len(logs))
 	}
 }

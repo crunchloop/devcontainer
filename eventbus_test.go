@@ -52,13 +52,11 @@ func TestBuildCompletedEvent_DurationMs_ResetsPerSource(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	ch1 <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:first"}
 
-	// Drain so the translator has processed the first completion before
-	// we reset the start timer for the second build.
 	waitForCompleted(t, out, "sha256:first")
 
-	bus.BuildChan(events.BuildSourceFeatures)
+	ch2 := bus.BuildChan(events.BuildSourceFeatures)
 	time.Sleep(10 * time.Millisecond)
-	ch1 <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:second"}
+	ch2 <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:second"}
 	bus.Close()
 	close(out)
 
@@ -179,61 +177,46 @@ func TestFeatureBuildChan_NamesFeatureSteps(t *testing.T) {
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "installing tool", Stream: "stdout", Vertex: "sha256:inst", VertexName: installStep}
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "DONE " + otherStep, LayerID: "sha256:other", Vertex: "sha256:other", VertexName: otherStep}
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "no vertex"}
-	seen := collectUntilCompleted(t, ch, out, "sha256:features")
 
 	// A later build on the same bus maps no steps, even one named alike.
-	ch = bus.BuildChan(events.BuildSourceDockerfile)
-	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "same name", Vertex: "sha256:df", VertexName: installStep}
+	// Events of the feature build that arrive after it starts (as when
+	// they were still buffered) keep the feature build's source and
+	// feature.
+	df := bus.BuildChan(events.BuildSourceDockerfile)
+	df <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "same name", Vertex: "sha256:df", VertexName: installStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "late install line", Vertex: "sha256:inst", VertexName: installStep}
 	bus.Close()
 	close(out)
-	for ev := range out {
-		seen = append(seen, ev)
-	}
 
-	got := map[string]string{} // Line or Status -> Feature
-	for _, ev := range seen {
+	type tag struct {
+		source  events.BuildSource
+		feature string
+	}
+	got := map[string]tag{} // Line or Status -> tag
+	for ev := range out {
 		switch e := ev.(type) {
 		case events.BuildLogEvent:
-			got[e.Line] = e.Feature
+			got[e.Line] = tag{e.Source, e.Feature}
 		case events.BuildLayerEvent:
-			got[e.Status] = e.Feature
+			got[e.Status] = tag{e.Source, e.Feature}
 		}
 	}
-	for key, want := range map[string]string{
-		"START " + installStep: feature,
-		"installing tool":      feature,
-		"DONE " + otherStep:    "",
-		"no vertex":            "",
-		"same name":            "",
+	fb := events.BuildSourceFeatures
+	for key, want := range map[string]tag{
+		"START " + installStep: {fb, feature},
+		"installing tool":      {fb, feature},
+		"DONE " + otherStep:    {fb, ""},
+		"no vertex":            {fb, ""},
+		"late install line":    {fb, feature},
+		"same name":            {events.BuildSourceDockerfile, ""},
 	} {
-		f, ok := got[key]
+		g, ok := got[key]
 		if !ok {
 			t.Errorf("no event %q", key)
 			continue
 		}
-		if f != want {
-			t.Errorf("event %q: Feature = %q, want %q", key, f, want)
-		}
-	}
-}
-
-// collectUntilCompleted sends a completion with digest on ch and returns
-// every event the bus emits up to it, so the build's events have all been
-// translated before the next BuildChan call.
-func collectUntilCompleted(t *testing.T, ch chan<- runtime.BuildEvent, out <-chan events.Event, digest string) []events.Event {
-	t.Helper()
-	ch <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: digest}
-	var seen []events.Event
-	deadline := time.After(time.Second)
-	for {
-		select {
-		case ev := <-out:
-			if e, ok := ev.(events.BuildCompletedEvent); ok && e.ImageID == digest {
-				return seen
-			}
-			seen = append(seen, ev)
-		case <-deadline:
-			t.Fatalf("timed out waiting for BuildCompletedEvent %s", digest)
+		if g != want {
+			t.Errorf("event %q: Source, Feature = %q, %q; want %q, %q", key, g.source, g.feature, want.source, want.feature)
 		}
 	}
 }
