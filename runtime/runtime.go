@@ -558,6 +558,20 @@ type BuildEvent struct {
 	Message string
 	LayerID string
 	Digest  string
+
+	// Stream is the output stream of a BuildEventLog line: "stdout" or
+	// "stderr". Empty when the source does not say; consumers should
+	// treat empty as "stdout".
+	Stream string
+
+	// Vertex is the BuildKit vertex digest a BuildEventLog line or a
+	// BuildEventLayer transition belongs to, and VertexName that
+	// vertex's name (e.g. "[2/3] RUN make") when known. Both are empty
+	// for output that does not come from BuildKit's status stream
+	// (classic builder output, image pulls). Lines from steps that run
+	// in parallel can be told apart by Vertex.
+	Vertex     string
+	VertexName string
 }
 
 type BuildEventKind string

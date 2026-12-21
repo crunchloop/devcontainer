@@ -15,8 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps that meaning. Compose sources carry it too: an extra bind's
   propagation becomes the service volume's `bind.propagation` on both
   backends.
+- **events** — BuildKit build output says which step and stream it
+  came from. `events.BuildLogEvent` and `events.BuildLayerEvent` gain
+  `Vertex` (the BuildKit vertex digest) and `VertexName` (e.g.
+  `[2/3] RUN make`), so log lines can be joined to their step even
+  when stages run in parallel; `runtime.BuildEvent` gains `Stream`,
+  `Vertex` and `VertexName` to carry them. Classic builder output and
+  image pulls leave them empty.
 
 ### Fixed
+
+- **build** — BuildKit log lines are whole and keep their stream.
+  Output that BuildKit sends in chunks ending mid-line is buffered per
+  vertex and stream and emitted as one line, instead of one event per
+  fragment. The rest of an unterminated line is emitted when its step
+  completes or the build ends. A line is capped at 16 KiB (longer ones
+  are split), and at most 64 unterminated lines are held at once.
+  stderr output is reported with `Stream: "stderr"`; it was always
+  `"stdout"`.
 
 - **feature** — feature install scripts get `_REMOTE_USER` and
   `_CONTAINER_USER`, as the dev container spec requires. Scripts that

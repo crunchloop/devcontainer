@@ -30,22 +30,37 @@ func (BuildStartEvent) EventType() string { return TypeBuildStart }
 // BuildLogEvent carries a raw line of build/pull output. Stream is
 // "stdout" or "stderr"; the docker build stream does not always
 // distinguish, in which case Stream is "stdout".
+//
+// Under BuildKit, Line is a whole line of one step's output, and Vertex
+// and VertexName name that step (the BuildKit vertex digest and its
+// name). They match the Vertex and VertexName of the step's
+// BuildLayerEvents, so lines can be joined to steps even when steps run
+// in parallel. Both are empty for output not attributed to a BuildKit
+// vertex (classic builder output, image pulls).
 type BuildLogEvent struct {
 	Base
-	Source BuildSource
-	Stream string
-	Line   string
+	Source     BuildSource
+	Stream     string
+	Line       string
+	Vertex     string
+	VertexName string
 }
 
 func (BuildLogEvent) EventType() string { return TypeBuildLog }
 
 // BuildLayerEvent carries per-layer pull/build progress. Status values:
 // "pulling", "extracting", "cached", "done".
+//
+// For BuildKit step transitions, Vertex and VertexName are the step's
+// vertex digest and name, as on BuildLogEvent. Both are empty for image
+// pulls and classic builder output.
 type BuildLayerEvent struct {
 	Base
-	Source  BuildSource
-	LayerID string
-	Status  string
+	Source     BuildSource
+	LayerID    string
+	Status     string
+	Vertex     string
+	VertexName string
 }
 
 func (BuildLayerEvent) EventType() string { return TypeBuildLayer }
