@@ -55,6 +55,12 @@ func foldRedraws(line []byte) []byte {
 // from growing the buffer, or from being split into pieces at
 // maxLogLineBytes. foldRedraws of the result is foldRedraws of tail.
 // The result may alias tail.
+//
+// So that a blank state never pushes the state kept before it out
+// through the split at maxLogLineBytes, a blank state that would make
+// the result longer than that is shortened from the front, by whole
+// spaces and escape sequences. Should text later be written after it,
+// the line's final state has fewer leading blanks than were written.
 func compactRedraws(tail []byte) []byte {
 	body := bytes.TrimRight(tail, "\r")
 	end := len(body)
@@ -71,10 +77,37 @@ func compactRedraws(tail []byte) []byte {
 	if isBlank(prev) {
 		return tail[i+1 : end]
 	}
-	out := make([]byte, 0, len(prev)+1+end-i-1)
+	last := tail[i+1 : end]
+	if room := maxLogLineBytes - len(prev) - 1; len(last) > room {
+		last = dropBlankPrefix(last, len(last)-room)
+	}
+	out := make([]byte, 0, len(prev)+1+len(last))
 	out = append(out, prev...)
 	out = append(out, '\r')
-	return append(out, tail[i+1:end]...)
+	return append(out, last...)
+}
+
+// dropBlankPrefix drops at least n bytes from the front of b, a blank
+// state (see mayBeBlank) and possibly a trailing '\r', cutting only
+// between whole spaces, tabs and escape sequences. It never drops an
+// unfinished escape sequence or the trailing '\r', so it may drop
+// fewer than n bytes.
+func dropBlankPrefix(b []byte, n int) []byte {
+	k := 0
+	for k < n && k < len(b) {
+		switch b[k] {
+		case ' ', '\t':
+			k++
+			continue
+		case 0x1b:
+			if j := csiEnd(b, k); j > 0 {
+				k = j
+				continue
+			}
+		}
+		return b[k:] // unfinished escape sequence, or the trailing '\r'
+	}
+	return b[k:]
 }
 
 // isBlank reports whether b shows nothing on a terminal line: it holds
@@ -91,28 +124,45 @@ func blank(b []byte, unfinishedOK bool) bool {
 		switch c := b[i]; {
 		case c == ' ' || c == '\t':
 		case c == 0x1b:
-			if i+1 == len(b) {
-				return unfinishedOK
-			}
-			if b[i+1] != '[' {
+			j := csiEnd(b, i)
+			if j < 0 {
 				return false
 			}
-			j := i + 2
-			for j < len(b) && b[j] >= 0x20 && b[j] <= 0x3f { // parameter and intermediate bytes
-				j++
-			}
-			if j == len(b) {
+			if j == 0 {
 				return unfinishedOK
 			}
-			if b[j] < 0x40 || b[j] > 0x7e {
-				return false // not a well-formed sequence
-			}
-			i = j
+			i = j - 1
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+// csiEnd returns the end of the ANSI CSI escape sequence (ESC '['
+// parameter and intermediate bytes, then a final byte) that starts at
+// b[i], an ESC: the index just past it; 0 when b ends before the
+// sequence is complete; -1 when the bytes there are not one.
+func csiEnd(b []byte, i int) int {
+	if i+1 == len(b) {
+		return 0
+	}
+	if b[i+1] != '[' {
+		return -1
+	}
+	j := i + 2
+	for j < len(b) && b[j] >= 0x20 && b[j] <= 0x3f {
+		j++
+	}
+	switch {
+	case j-i-2 > maxCSIParams:
+		return -1 // too long to be a sequence a terminal would honor
+	case j == len(b):
+		return 0
+	case b[j] < 0x40 || b[j] > 0x7e:
+		return -1
+	}
+	return j + 1
 }
 
 // foldRedrawLines applies foldRedraws to each '\n'-separated line of s.
@@ -151,4 +201,24 @@ var wgetDotMeter = regexp.MustCompile(
 // recognize is ordinary output.
 func isProgressLine(line string) bool {
 	return wgetDotMeter.MatchString(line)
+}
+
+// maxCSIParams bounds the parameter and intermediate bytes of an
+// escape sequence csiEnd accepts. Real ones have a few; a longer run
+// is treated as text, so an unfinished sequence can't keep a tail
+// growing past the line cap.
+const maxCSIParams = 32
+
+// splitsAtCap reports whether the unterminated line tail, as
+// compactRedraws leaves it, is to be emitted in pieces: its first
+// state is longer than maxLogLineBytes. Only the first state counts,
+// so a blank state after a kept one never sends the kept one out
+// early; compactRedraws keeps the blank state short enough that such
+// a tail stays within a few bytes of maxLogLineBytes.
+func splitsAtCap(tail []byte) bool {
+	first := tail
+	if i := bytes.IndexByte(tail, '\r'); i >= 0 {
+		first = tail[:i]
+	}
+	return len(first) > maxLogLineBytes
 }

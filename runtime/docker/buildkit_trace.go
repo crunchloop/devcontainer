@@ -358,7 +358,7 @@ func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, out *buildEventSende
 		data = data[i+1:]
 	}
 	data = compactRedraws(data)
-	for len(data) > maxLogLineBytes {
+	for splitsAtCap(data) {
 		cut := lineCut(data, maxLogLineBytes)
 		d.emitLine(key, data[:cut], out)
 		data = data[cut:]

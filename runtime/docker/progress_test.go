@@ -381,3 +381,144 @@ func TestCompactRedraws_Random(t *testing.T) {
 		}
 	}
 }
+
+// maxTail bounds an unterminated tail as compactRedraws and
+// splitsAtCap leave it: a state of at most maxLogLineBytes, then at
+// most a '\r', an unfinished escape sequence and a trailing '\r'.
+const maxTail = maxLogLineBytes + 1 + 2 + maxCSIParams + 1
+
+// TestBuildkitTrace_LongBlankRedrawKeepsState: a blank redraw longer
+// than the line cap neither sends the state before it out early nor
+// comes out as a whitespace line.
+func TestBuildkitTrace_LongBlankRedrawKeepsState(t *testing.T) {
+	cases := []struct {
+		name, end string
+		want      []logLine
+	}{
+		{"later redraw", "\r20%\n", []logLine{{"sha256:aaa", "", "stdout", "20%"}}},
+		{"no later redraw", "\n", []logLine{{"sha256:aaa", "", "stdout", "10%"}}},
+		{"clear-line escape", "\x1b[K\r\n", []logLine{{"sha256:aaa", "", "stdout", "10%"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := newBuildkitTraceDecoder()
+			ch := make(chan runtime.BuildEvent, 16)
+			const v = "sha256:aaa"
+			key := lineKey{vertex: v, stream: 1}
+			feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, "10%\r")})
+			for i := 0; i < 5; i++ {
+				feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, strings.Repeat(" ", maxLogLineBytes/2))})
+				if b := d.partial[key]; b == nil || len(b.data) > maxTail {
+					t.Fatalf("after %d blank chunks: tail %d bytes, want at most %d", i+1, len(b.data), maxTail)
+				}
+			}
+			if got := logLines(drain(ch)); len(got) != 0 {
+				t.Fatalf("emitted before the line ended: %+v", got)
+			}
+			feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, c.end)})
+			assertLines(t, drain(ch), c.want)
+		})
+	}
+
+	// Without a line end, the kept state is what goes out at completion.
+	d := newBuildkitTraceDecoder()
+	ch := make(chan runtime.BuildEvent, 16)
+	const v, vn = "sha256:bbb", "[1/1] RUN fetch"
+	feed(t, d, ch, [][]byte{vertex(v, vn, false, true, false, "")}, nil)
+	feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, "10%\r"+strings.Repeat(" ", 2*maxLogLineBytes))})
+	feed(t, d, ch, [][]byte{vertex(v, vn, false, true, true, "")}, nil)
+	assertLines(t, drain(ch), []logLine{{v, vn, "stdout", "10%"}})
+}
+
+// TestBuildkitTrace_TailBounded: whatever mix of long states, blank
+// redraws and unfinished escape sequences arrives, an unterminated
+// tail stays within maxTail.
+func TestBuildkitTrace_TailBounded(t *testing.T) {
+	pieces := []string{
+		strings.Repeat("p", maxLogLineBytes),
+		strings.Repeat("q", maxLogLineBytes+7),
+		strings.Repeat(" ", maxLogLineBytes),
+		"\r", "\r\r", "\x1b[", "\x1b[2", "K", "\x1b[K",
+		"\x1b[" + strings.Repeat("1", 3*maxCSIParams),
+		"10%", " ",
+	}
+	rng := rand.New(rand.NewSource(2))
+	d := newBuildkitTraceDecoder()
+	ch := make(chan runtime.BuildEvent, 1024)
+	const v = "sha256:aaa"
+	key := lineKey{vertex: v, stream: 1}
+	for n := 0; n < 2000; n++ {
+		feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, pieces[rng.Intn(len(pieces))])})
+		drain(ch)
+		if b := d.partial[key]; b != nil && len(b.data) > maxTail {
+			t.Fatalf("step %d: tail %d bytes, want at most %d", n, len(b.data), maxTail)
+		}
+	}
+}
+
+func TestStreamComposeOutput_LongBlankRedrawKeepsState(t *testing.T) {
+	blank := strings.Repeat(" ", 2*maxLogLineBytes)
+	for in, want := range map[string]string{
+		"10%\r" + blank + "\r20%\n": "20%",
+		"10%\r" + blank + "\n":      "10%",
+		"10%\r" + blank:             "10%",
+	} {
+		ch := make(chan runtime.BuildEvent, 16)
+		streamComposeOutput(strings.NewReader(in), newBuildEventSender(ch))
+		assertLogEvents(t, drain(ch), []logEvent{{want, false}})
+	}
+}
+
+func TestStreamBuildOutput_ClassicLongBlankRedraw(t *testing.T) {
+	blank := strings.Repeat(" ", 2*maxLogLineBytes)
+	body := buildStream(t,
+		map[string]any{"stream": "10%\r" + blank + "\r20%\n"},
+		map[string]any{"stream": "10%\r" + blank + "\n"},
+	)
+	ch := make(chan runtime.BuildEvent, 16)
+	if err := streamBuildOutput(context.Background(), body, newBuildEventSender(ch)); err != nil {
+		t.Fatal(err)
+	}
+	assertLogEvents(t, drain(ch), []logEvent{{"20%", false}, {"10%", false}})
+}
+
+func TestDropBlankPrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"     ", 3, "  "},
+		{"  \x1b[2K  ", 3, "  "}, // whole escape sequences only
+		{"  \x1b[2K  ", 2, "\x1b[2K  "},
+		{"   \x1b[", 10, "\x1b["}, // unfinished: kept
+		{"   \r", 10, "\r"},       // trailing '\r': kept
+		{"\t\t", 0, "\t\t"},
+	}
+	for _, c := range cases {
+		if got := string(dropBlankPrefix([]byte(c.in), c.n)); got != c.want {
+			t.Errorf("dropBlankPrefix(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
+	}
+	// An escape sequence too long to be real is not blank.
+	if long := "\x1b[" + strings.Repeat("1", maxCSIParams+1); mayBeBlank([]byte(long)) || isBlank([]byte(long+"K")) {
+		t.Errorf("over-long escape sequence counted as blank")
+	}
+}
+
+// TestBuildkitTrace_FullLengthStateThenBlank: a kept state of the full
+// line cap, then a blank redraw that can't be shortened (an unfinished
+// escape sequence), is held, not split, and goes out once.
+func TestBuildkitTrace_FullLengthStateThenBlank(t *testing.T) {
+	d := newBuildkitTraceDecoder()
+	ch := make(chan runtime.BuildEvent, 16)
+	const v = "sha256:aaa"
+	full := strings.Repeat("p", maxLogLineBytes)
+	feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, full)})
+	feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, "\r   \x1b[2")})
+	if got := logLines(drain(ch)); len(got) != 0 {
+		t.Fatalf("emitted before the line ended: %d lines", len(got))
+	}
+	feed(t, d, ch, nil, [][]byte{vertexLogOn(v, 1, "K\n")})
+	assertLines(t, drain(ch), []logLine{{v, "", "stdout", full}})
+}

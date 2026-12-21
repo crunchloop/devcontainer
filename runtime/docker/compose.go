@@ -208,7 +208,7 @@ func streamComposeOutput(r io.Reader, out *buildEventSender) {
 				buf = buf[nl+1:]
 			}
 			buf = compactRedraws(buf)
-			for len(buf) > maxLogLineBytes {
+			for splitsAtCap(buf) {
 				cut := lineCut(buf, maxLogLineBytes)
 				emitComposeLine(out, buf[:cut])
 				buf = buf[cut:]
