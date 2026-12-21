@@ -65,9 +65,11 @@ const buildkitStreamStderr = 2
 // VertexLog records carry output in chunks that may end mid-line. The
 // decoder keeps the unterminated tail per (vertex, stream) and emits
 // only whole lines, each tagged with its vertex, the vertex's name and
-// its stream. A tail is flushed as a line when its vertex completes,
-// when it grows past maxLogLineBytes, when its buffer is evicted (see
-// maxOpenLineBuffers), and at the end of the build (flush).
+// its stream. Carriage-return redraws within a line are folded to the
+// line's final state (see progress.go). A tail is flushed as a line
+// when its vertex completes, when it grows past maxLogLineBytes, when
+// its buffer is evicted (see maxOpenLineBuffers), and at the end of the
+// build (flush).
 type buildkitTraceDecoder struct {
 	vertices map[string]*vertexState
 	partial  map[lineKey]*lineBuf
@@ -335,9 +337,11 @@ func decodeLog(buf []byte) (l vertexLogRecord, ok bool) {
 }
 
 // handleLog appends a VertexLog chunk to its (vertex, stream) buffer,
-// emits every whole line, and keeps the unterminated tail. The tail is
+// emits every whole line, and keeps the unterminated tail, compacted
+// to the redraws it can still need (compactRedraws). The tail is
 // emitted at once if the vertex has already completed: no completion
-// will come to flush it.
+// will come to flush it. Such late output is therefore folded only
+// within each chunk.
 func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, out *buildEventSender) {
 	key := lineKey{vertex: l.vertex, stream: l.stream}
 	data := l.msg
@@ -353,6 +357,7 @@ func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, out *buildEventSende
 		d.emitLine(key, data[:i], out)
 		data = data[i+1:]
 	}
+	data = compactRedraws(data)
 	for len(data) > maxLogLineBytes {
 		cut := lineCut(data, maxLogLineBytes)
 		d.emitLine(key, data[:cut], out)
@@ -426,11 +431,12 @@ func (d *buildkitTraceDecoder) flushKey(k lineKey, out *buildEventSender) {
 	d.emitLine(k, b.data, out)
 }
 
-// emitLine emits one line of a vertex's output. Empty lines are
-// dropped, as they always were. A line is at most
-// maxLogLineBytes here: handleLog splits longer tails, and a complete
-// line longer than that is split too.
+// emitLine emits one line of a vertex's output, folded to its final
+// state (foldRedraws). Empty lines are dropped, as they always were. A
+// line is at most maxLogLineBytes here: handleLog splits longer tails,
+// and a complete line longer than that is split too.
 func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventSender) {
+	line = foldRedraws(line)
 	for len(line) > maxLogLineBytes {
 		cut := lineCut(line, maxLogLineBytes)
 		d.emitLine(k, line[:cut], out)
@@ -443,9 +449,11 @@ func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventS
 	if st := d.vertices[k.vertex]; st != nil {
 		name = st.name
 	}
+	msg := string(line)
 	d.emit(out, runtime.BuildEvent{
 		Kind:       runtime.BuildEventLog,
-		Message:    string(line),
+		Message:    msg,
+		Progress:   isProgressLine(msg),
 		Stream:     streamName(k.stream),
 		Vertex:     k.vertex,
 		VertexName: name,

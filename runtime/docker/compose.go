@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/crunchloop/devcontainer/runtime"
 )
@@ -171,33 +171,9 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 	// Stream stdout lines to events while the process runs.
 	out := newBuildEventSender(events) // used only by the goroutine below
 	doneStdout := make(chan struct{})
-	var emitted atomic.Int32
 	go func() {
 		defer close(doneStdout)
-		buf := make([]byte, 0, 4096)
-		tmp := make([]byte, 1024)
-		for {
-			n, rerr := stdoutPipe.Read(tmp)
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
-				for {
-					nl := bytes.IndexByte(buf, '\n')
-					if nl < 0 {
-						break
-					}
-					line := strings.TrimRight(string(buf[:nl]), "\r")
-					buf = buf[nl+1:]
-					emitComposeEvent(out, line)
-					emitted.Add(1)
-				}
-			}
-			if rerr != nil {
-				break
-			}
-		}
-		if len(buf) > 0 {
-			emitComposeEvent(out, strings.TrimRight(string(buf), "\r"))
-		}
+		streamComposeOutput(stdoutPipe, out)
 	}()
 
 	waitErr := cmd.Wait()
@@ -209,11 +185,55 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 	return nil
 }
 
-func emitComposeEvent(out *buildEventSender, line string) {
-	if line == "" {
-		return
+// streamComposeOutput reads r until it fails or ends and sends each
+// line as a BuildEventLog, folded to its final state (foldRedraws) and
+// flagged when it looks like a progress meter. Lines are capped at
+// maxLogLineBytes, as BuildKit output is: a longer line, or an
+// unterminated tail that grows past the cap, goes out in pieces. The
+// tail is compacted to its latest redraw as it grows, and sent at the
+// end.
+func streamComposeOutput(r io.Reader, out *buildEventSender) {
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 1024)
+	for {
+		n, rerr := r.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			for {
+				nl := bytes.IndexByte(buf, '\n')
+				if nl < 0 {
+					break
+				}
+				emitComposeLine(out, buf[:nl])
+				buf = buf[nl+1:]
+			}
+			buf = compactRedraws(buf)
+			for len(buf) > maxLogLineBytes {
+				cut := lineCut(buf, maxLogLineBytes)
+				emitComposeLine(out, buf[:cut])
+				buf = buf[cut:]
+			}
+		}
+		if rerr != nil {
+			break
+		}
 	}
-	out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: line})
+	emitComposeLine(out, buf)
+}
+
+// emitComposeLine sends one line of compose output, folded to its
+// final state and split at maxLogLineBytes. Empty lines are dropped.
+func emitComposeLine(out *buildEventSender, line []byte) {
+	line = foldRedraws(line)
+	for len(line) > 0 {
+		cut := len(line)
+		if cut > maxLogLineBytes {
+			cut = lineCut(line, maxLogLineBytes)
+		}
+		msg := string(line[:cut])
+		line = line[cut:]
+		out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: msg, Progress: isProgressLine(msg)})
+	}
 }
 
 func composeFailedFromExitErr(args []string, err error, stderr *bytes.Buffer) error {

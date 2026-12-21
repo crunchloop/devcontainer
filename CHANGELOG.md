@@ -42,6 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ends. In the runtime, `runtime.BuildEvent.Dropped` carries the events
   a `BuildImage`, `PullImage` or `ComposeUp` call dropped, on its next
   delivered event.
+- **events** — Progress meters in build output are folded or flagged.
+  A line redrawn with bare carriage returns (`50%\r100%`, as `apt-get`
+  and `curl` draw their meters) is emitted once, as its final state,
+  instead of once per redraw; `\r\n` is an ordinary line end, and a
+  redraw that only wipes the line (spaces or a clear-line escape) does
+  not replace the state before it. An unterminated line that keeps
+  redrawing holds only its latest state, within the existing 16 KiB
+  line cap. Meters drawn with plain newlines are still emitted line by
+  line, and lines of wget's dot meter are marked with the new
+  `Progress` field on `events.BuildLogEvent` (and
+  `runtime.BuildEvent`), so consumers can fold or hide them. This
+  applies to BuildKit output and to the stdout that `ComposeUp` streams;
+  compose stdout lines are now capped at 16 KiB too. Classic builder
+  output is folded within each message the daemon sends.
 
 ### Fixed
 

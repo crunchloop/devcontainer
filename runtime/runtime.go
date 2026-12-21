@@ -574,6 +574,15 @@ type BuildEvent struct {
 	Vertex     string
 	VertexName string
 
+	// Progress marks a BuildEventLog line that looks like a line of a
+	// progress meter drawn with plain newlines, such as wget's dot
+	// meter. Such lines are still sent; consumers may fold a run of
+	// them (keeping the last) or hide them. Detection is conservative:
+	// a line not recognized as a meter has Progress false. Meters that
+	// redraw a line with a bare carriage return need no flag: the
+	// runtime sends only the line's final state.
+	Progress bool
+
 	// Dropped is how many events the sender dropped, because the
 	// channel was full, since it last delivered one. Sends never block:
 	// an event that finds the channel full is dropped, and the count
