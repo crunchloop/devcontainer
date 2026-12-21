@@ -129,6 +129,12 @@ type UpOptions struct {
 	// Engine.Up itself leaves this nil; prepareBaseImage and layerFeatures
 	// merge override values into their runtime.BuildSpec when non-nil.
 	override *buildOverride
+
+	// composeServiceUser is the compose primary service's `user:`, set by
+	// createFreshCompose. Feature install scripts fall back to it for
+	// _CONTAINER_USER before the image's own USER, as the reference CLI
+	// does. Never read or written by callers.
+	composeServiceUser string
 }
 
 // buildOverride is the bag of build-time knobs Engine.Build threads
@@ -714,6 +720,7 @@ func (e *Engine) createFreshCompose(ctx context.Context, cfg *config.ResolvedCon
 		}
 	}
 
+	opts.composeServiceUser = primary.User
 	finalImage, baseLayers, err := e.layerFeatures(ctx, cfg, baseImage, opts)
 	if err != nil {
 		return nil, err
@@ -1394,8 +1401,12 @@ func (e *Engine) layerFeatures(ctx context.Context, cfg *config.ResolvedConfig, 
 	// Read the base image's devcontainer.metadata label unconditionally —
 	// it carries baked-in config (remoteUser, lifecycle hooks, env, ...)
 	// that the merge pipeline must see even when no features are layered.
-	var baseMeta []config.FeatureMetadata
+	var (
+		baseMeta  []config.FeatureMetadata
+		imageUser string
+	)
 	if details, err := e.runtime.InspectImage(ctx, baseImage); err == nil && details != nil {
+		imageUser = details.User
 		if label := details.Labels[feature.MetadataLabel]; label != "" {
 			if parsed, err := feature.ParseMetadataLabel(label); err == nil {
 				baseMeta = parsed
@@ -1521,11 +1532,13 @@ func (e *Engine) layerFeatures(ctx context.Context, cfg *config.ResolvedConfig, 
 	cfg.Warnings = append(cfg.Warnings, oWarns...)
 
 	plan := feature.BuildPlan{
-		BaseImage:         baseImage,
-		Features:          cfg.Features,
-		RemoteUser:        cfg.RemoteUser,
-		ContainerUser:     cfg.ContainerUser,
-		BaseImageMetadata: baseMeta,
+		BaseImage:          baseImage,
+		Features:           cfg.Features,
+		RemoteUser:         cfg.RemoteUser,
+		ContainerUser:      cfg.ContainerUser,
+		BaseImageMetadata:  baseMeta,
+		ComposeServiceUser: opts.composeServiceUser,
+		ImageUser:          imageUser,
 	}
 	if !plan.HasWork() {
 		return baseImage, baseMeta, nil

@@ -457,6 +457,64 @@ func TestGenerateBuildContext_BuiltinEnvNamesUsers(t *testing.T) {
 	}
 }
 
+// TestFeatureUsers_Resolution pins the reference CLI's order
+// (findContainerUsers): devcontainer.json, then the base image's
+// metadata entries (last wins), then the compose service's user, then
+// the image's USER, then root; remoteUser defaults to containerUser.
+func TestFeatureUsers_Resolution(t *testing.T) {
+	meta := func(container, remote string) config.FeatureMetadata {
+		return config.FeatureMetadata{ContainerUser: container, RemoteUser: remote}
+	}
+	cases := []struct {
+		name                      string
+		plan                      BuildPlan
+		wantContainer, wantRemote string
+	}{
+		{"nothing is root", BuildPlan{}, "root", "root"},
+		{"image user", BuildPlan{ImageUser: "node"}, "node", "node"},
+		{"image user:group", BuildPlan{ImageUser: "node:staff"}, "node", "node"},
+		{"image numeric uid:gid", BuildPlan{ImageUser: "1000:1000"}, "1000", "1000"},
+		{"compose user beats image", BuildPlan{ComposeServiceUser: "app", ImageUser: "node"}, "app", "app"},
+		{"base metadata remoteUser", BuildPlan{BaseImageMetadata: []config.FeatureMetadata{meta("", "vscode")}}, "root", "vscode"},
+		{"base metadata remoteUser over image user", BuildPlan{ImageUser: "node", BaseImageMetadata: []config.FeatureMetadata{meta("", "vscode")}}, "node", "vscode"},
+		{"base metadata containerUser beats compose and image", BuildPlan{ComposeServiceUser: "app", ImageUser: "node", BaseImageMetadata: []config.FeatureMetadata{meta("dev", "")}}, "dev", "dev"},
+		{"base metadata last wins", BuildPlan{BaseImageMetadata: []config.FeatureMetadata{meta("a", "ra"), meta("b", ""), meta("", "rc")}}, "b", "rc"},
+		{"config beats base metadata", BuildPlan{ContainerUser: "cfg", RemoteUser: "rcfg", BaseImageMetadata: []config.FeatureMetadata{meta("dev", "vscode")}}, "cfg", "rcfg"},
+		{"config containerUser, base remoteUser", BuildPlan{ContainerUser: "cfg", BaseImageMetadata: []config.FeatureMetadata{meta("", "vscode")}}, "cfg", "vscode"},
+		{"config remoteUser, base containerUser", BuildPlan{RemoteUser: "rcfg", ImageUser: "node", BaseImageMetadata: []config.FeatureMetadata{meta("dev", "")}}, "dev", "rcfg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, r := featureUsers(tc.plan)
+			if c != tc.wantContainer || r != tc.wantRemote {
+				t.Errorf("featureUsers = (%q, %q), want (%q, %q)", c, r, tc.wantContainer, tc.wantRemote)
+			}
+		})
+	}
+}
+
+// TestGenerateBuildContext_BuiltinEnvFromBaseMetadata is the case the
+// review found: an image such as mcr.microsoft.com/devcontainers/base
+// records remoteUser in its label and devcontainer.json names no user.
+func TestGenerateBuildContext_BuiltinEnvFromBaseMetadata(t *testing.T) {
+	dst := t.TempDir()
+	plan := BuildPlan{
+		BaseImage:         "mcr.microsoft.com/vscode/devcontainers/base:debian",
+		BaseImageMetadata: []config.FeatureMetadata{{ID: "ghcr.io/devcontainers/features/common-utils:2"}, {RemoteUser: "vscode"}},
+		Features:          []config.ResolvedFeature{fixtureFeature(t, "git", "1.0")},
+	}
+	if err := GenerateBuildContext(plan, dst); err != nil {
+		t.Fatalf("GenerateBuildContext: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "build-context", "builtin.env"))
+	if err != nil {
+		t.Fatalf("builtin.env: %v", err)
+	}
+	if want := "_CONTAINER_USER='root'\n_REMOTE_USER='vscode'\n"; string(got) != want {
+		t.Errorf("builtin.env = %q, want %q", got, want)
+	}
+}
+
 func TestGenerateBuildContext_HomesAreTheUsers(t *testing.T) {
 	dst := t.TempDir()
 	plan := BuildPlan{
@@ -501,7 +559,7 @@ func TestPasswdHome_RunsInSh(t *testing.T) {
 	// shadowing getent with a command that fails.
 	cmd := strings.ReplaceAll(passwdHome("$U"), "/etc/passwd", passwd)
 	script := "getent() { return 2; }; echo \"H=$(" + cmd + ")\""
-	for user, want := range map[string]string{"vscode": "H=/home/vscode", "root": "H=/root", "nobody-here": "H="} {
+	for user, want := range map[string]string{"vscode": "H=/home/vscode", "root": "H=/root", "1000": "H=/home/vscode", "0": "H=/root", "nobody-here": "H="} {
 		c := exec.Command("sh", "-c", script)
 		c.Env = append(os.Environ(), "U="+user)
 		got, err := c.CombinedOutput()

@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   specification". `_REMOTE_USER_HOME` and `_CONTAINER_USER_HOME` are now
   those users' homes; before, both were root's. `containerUser` defaults
   to root and `remoteUser` to `containerUser`.
+- **feature** — the `_REMOTE_USER` and `_CONTAINER_USER` given to feature
+  install scripts are resolved as the reference CLI does: devcontainer.json,
+  then the base image's `devcontainer.metadata` entries (the last one naming
+  a user wins), then the compose service's `user`, then the image's `USER`,
+  then root; `remoteUser` still defaults to `containerUser`. An image such
+  as `mcr.microsoft.com/devcontainers/base`, whose label sets `remoteUser:
+  vscode`, gave features root when devcontainer.json named no user. A
+  `user:group` `USER` counts as its user, and a numeric uid's home is found
+  through `/etc/passwd`'s uid field.
 - **compose** — a service volume's `bind.propagation` is no longer
   dropped: the native orchestrator passes it to the container, and the
   shell-out backend's run override keeps it on the volumes it rewrites.
