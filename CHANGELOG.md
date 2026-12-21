@@ -46,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Build events were tagged with a source when they were translated,
   not when they were sent, so events of one build still buffered when
   the next build started were reported with the next build's source.
-  Each build now has its own event channel.
+  Starting a build now queues its source behind the events already
+  sent, so each event keeps its build and events stay in send order.
 
 - **feature** — feature install scripts get `_REMOTE_USER` and
   `_CONTAINER_USER`, as the dev container spec requires. Scripts that
