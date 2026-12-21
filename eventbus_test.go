@@ -98,3 +98,59 @@ func drainCompleted(out chan events.Event, digest string) *events.BuildCompleted
 	}
 	return nil
 }
+
+func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
+	src := events.BuildSourceDockerfile
+
+	got := translateBuildEvent(runtime.BuildEvent{
+		Kind:       runtime.BuildEventLog,
+		Message:    "warning: example",
+		Stream:     "stderr",
+		Vertex:     "sha256:aaa",
+		VertexName: "[1/1] RUN make",
+	}, src, time.Time{})
+	want := events.BuildLogEvent{
+		Source:     src,
+		Stream:     "stderr",
+		Line:       "warning: example",
+		Vertex:     "sha256:aaa",
+		VertexName: "[1/1] RUN make",
+	}
+	if got != want {
+		t.Errorf("log event = %+v, want %+v", got, want)
+	}
+
+	// No stream (classic builder, compose, pulls): stdout, as before.
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{})
+	if want := (events.BuildLogEvent{Source: src, Stream: "stdout", Line: "Step 1/2"}); got != want {
+		t.Errorf("log event = %+v, want %+v", got, want)
+	}
+}
+
+func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
+	src := events.BuildSourceDockerfile
+
+	got := translateBuildEvent(runtime.BuildEvent{
+		Kind:       runtime.BuildEventLayer,
+		Message:    "DONE [1/1] RUN make",
+		LayerID:    "sha256:aaa",
+		Vertex:     "sha256:aaa",
+		VertexName: "[1/1] RUN make",
+	}, src, time.Time{})
+	want := events.BuildLayerEvent{
+		Source:     src,
+		LayerID:    "sha256:aaa",
+		Status:     "DONE [1/1] RUN make",
+		Vertex:     "sha256:aaa",
+		VertexName: "[1/1] RUN make",
+	}
+	if got != want {
+		t.Errorf("layer event = %+v, want %+v", got, want)
+	}
+
+	// Pull progress carries no vertex.
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{})
+	if want := (events.BuildLayerEvent{Source: events.BuildSourceImage, LayerID: "abc", Status: "Downloading"}); got != want {
+		t.Errorf("pull event = %+v, want %+v", got, want)
+	}
+}

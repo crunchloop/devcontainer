@@ -1,15 +1,36 @@
 package docker
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"strings"
+	"sort"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/crunchloop/devcontainer/runtime"
 )
+
+// Bounds on the partial-line buffers kept by buildkitTraceDecoder.
+const (
+	// maxLogLineBytes caps one emitted log line. A line that grows past
+	// it, with no newline yet, is emitted in pieces of at most this
+	// size.
+	maxLogLineBytes = 16 << 10
+
+	// maxOpenLineBuffers caps how many (vertex, stream) pairs may hold
+	// an unterminated line at once. Opening one more flushes the least
+	// recently written buffer first, so memory stays bounded at about
+	// maxOpenLineBuffers * maxLogLineBytes however many vertices a
+	// build has.
+	maxOpenLineBuffers = 64
+)
+
+// buildkitStreamStderr is the VertexLog stream number of stderr
+// (stdout is 1).
+const buildkitStreamStderr = 2
 
 // buildkitTraceDecoder decodes the `moby.buildkit.trace` aux records
 // dockerd emits when building under BuildKit. The aux payload is a
@@ -34,21 +55,62 @@ import (
 // types live in github.com/moby/buildkit, which would pull ~250
 // transitive modules (containerd, k8s, sigstore, AWS/Azure SDKs). The
 // fields we care about (name, cached, started, completed, error, log
-// msg) are stable and a hand-roll is ~150 LOC.
+// vertex, stream and msg) are stable and a hand-roll is small.
 //
 // State is tracked across StatusResponse updates: BuildKit re-sends the
 // same vertex digest with incremental field updates. We dedupe by
-// emitting BuildLayerEvent only on start- and complete-transitions per
-// digest; VertexLog records always emit BuildLogEvent.
+// emitting a BuildEventLayer only on start- and complete-transitions
+// per digest.
+//
+// VertexLog records carry output in chunks that may end mid-line. The
+// decoder keeps the unterminated tail per (vertex, stream) and emits
+// only whole lines, each tagged with its vertex, the vertex's name and
+// its stream. A tail is flushed as a line when its vertex completes,
+// when it grows past maxLogLineBytes, when its buffer is evicted (see
+// maxOpenLineBuffers), and at the end of the build (flush).
 type buildkitTraceDecoder struct {
-	seenStart    map[string]bool
-	seenComplete map[string]bool
+	vertices map[string]*vertexState
+	partial  map[lineKey]*lineBuf
+	seq      uint64 // write counter, orders partial buffers by recency
+}
+
+// vertexState is what the decoder remembers about one vertex digest.
+type vertexState struct {
+	name      string
+	started   bool
+	completed bool
+}
+
+// lineKey identifies one partial-line buffer.
+type lineKey struct {
+	vertex string
+	stream int64
+}
+
+// lineBuf is an unterminated line and the time (in decoder writes) it
+// was last appended to.
+type lineBuf struct {
+	data []byte
+	seq  uint64
+}
+
+// vertexUpdate is one decoded Vertex record.
+type vertexUpdate struct {
+	digest, name, err         string
+	cached, started, complete bool
+}
+
+// vertexLogRecord is one decoded VertexLog record.
+type vertexLogRecord struct {
+	vertex string
+	stream int64
+	msg    []byte
 }
 
 func newBuildkitTraceDecoder() *buildkitTraceDecoder {
 	return &buildkitTraceDecoder{
-		seenStart:    map[string]bool{},
-		seenComplete: map[string]bool{},
+		vertices: map[string]*vertexState{},
+		partial:  map[lineKey]*lineBuf{},
 	}
 }
 
@@ -68,163 +130,351 @@ func (d *buildkitTraceDecoder) handleAux(aux json.RawMessage, events chan<- runt
 	d.decodeStatus(raw, events)
 }
 
+// decodeStatus parses one StatusResponse and emits its events in this
+// order: start transitions, log lines, complete transitions. A single
+// response may carry a vertex's start, its output and its completion;
+// this order keeps the output between the two layer events, and lets a
+// completion flush the vertex's last unterminated line before its DONE
+// event.
 func (d *buildkitTraceDecoder) decodeStatus(buf []byte, events chan<- runtime.BuildEvent) {
+	var (
+		vertexes []vertexUpdate
+		logs     []vertexLogRecord
+	)
+	// Parse what is well-formed; stop at the first malformed field and
+	// still act on the records parsed before it.
+parse:
 	for len(buf) > 0 {
 		num, typ, n := protowire.ConsumeTag(buf)
 		if n < 0 {
-			return
+			break
 		}
 		buf = buf[n:]
 		switch {
 		case num == 1 && typ == protowire.BytesType: // Vertex
 			v, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				break parse
 			}
-			d.decodeVertex(v, events)
+			if u, ok := decodeVertex(v); ok {
+				vertexes = append(vertexes, u)
+			}
 			buf = buf[m:]
 		case num == 3 && typ == protowire.BytesType: // VertexLog
 			v, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				break parse
 			}
-			d.decodeLog(v, events)
+			if l, ok := decodeLog(v); ok {
+				logs = append(logs, l)
+			}
 			buf = buf[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, buf)
 			if m < 0 {
-				return
+				break parse
 			}
 			buf = buf[m:]
 		}
 	}
+
+	for _, u := range vertexes {
+		st := d.vertex(u.digest)
+		st.name = u.name
+		if u.started && !st.started {
+			st.started = true
+			d.emit(events, runtime.BuildEvent{
+				Kind:       runtime.BuildEventLayer,
+				Message:    fmt.Sprintf("START %s", u.name),
+				LayerID:    u.digest,
+				Vertex:     u.digest,
+				VertexName: u.name,
+			})
+		}
+	}
+	for _, l := range logs {
+		d.handleLog(l, events)
+	}
+	for _, u := range vertexes {
+		st := d.vertex(u.digest)
+		if !u.complete || st.completed {
+			continue
+		}
+		st.completed = true
+		d.flushVertex(u.digest, events)
+		status := "DONE"
+		switch {
+		case u.err != "":
+			status = "ERROR: " + u.err
+		case u.cached:
+			status = "CACHED"
+		}
+		d.emit(events, runtime.BuildEvent{
+			Kind:       runtime.BuildEventLayer,
+			Message:    fmt.Sprintf("%s %s", status, u.name),
+			LayerID:    u.digest,
+			Vertex:     u.digest,
+			VertexName: u.name,
+		})
+	}
 }
 
-func (d *buildkitTraceDecoder) decodeVertex(buf []byte, events chan<- runtime.BuildEvent) {
-	var (
-		digest, name, vErr       string
-		cached                   bool
-		hasStarted, hasCompleted bool
-	)
+// vertex returns the state for digest, creating it if needed.
+func (d *buildkitTraceDecoder) vertex(digest string) *vertexState {
+	st := d.vertices[digest]
+	if st == nil {
+		st = &vertexState{}
+		d.vertices[digest] = st
+	}
+	return st
+}
+
+// decodeVertex parses a Vertex record. ok is false when the record is
+// malformed or lacks a digest or name.
+func decodeVertex(buf []byte) (u vertexUpdate, ok bool) {
 	for len(buf) > 0 {
 		num, typ, n := protowire.ConsumeTag(buf)
 		if n < 0 {
-			return
+			return u, false
 		}
 		buf = buf[n:]
 		switch {
 		case num == 1 && typ == protowire.BytesType:
 			s, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			digest = string(s)
+			u.digest = string(s)
 			buf = buf[m:]
 		case num == 3 && typ == protowire.BytesType:
 			s, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			name = string(s)
+			u.name = string(s)
 			buf = buf[m:]
 		case num == 4 && typ == protowire.VarintType:
 			v, m := protowire.ConsumeVarint(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			cached = v != 0
+			u.cached = v != 0
 			buf = buf[m:]
 		case num == 5 && typ == protowire.BytesType:
 			_, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			hasStarted = true
+			u.started = true
 			buf = buf[m:]
 		case num == 6 && typ == protowire.BytesType:
 			_, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			hasCompleted = true
+			u.complete = true
 			buf = buf[m:]
 		case num == 7 && typ == protowire.BytesType:
 			s, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return u, false
 			}
-			vErr = string(s)
+			u.err = string(s)
 			buf = buf[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, buf)
 			if m < 0 {
-				return
+				return u, false
 			}
 			buf = buf[m:]
 		}
 	}
-	if digest == "" || name == "" {
-		return
-	}
-	if hasStarted && !d.seenStart[digest] {
-		d.seenStart[digest] = true
-		emitBuildEvent(events, runtime.BuildEvent{
-			Kind:    runtime.BuildEventLayer,
-			Message: fmt.Sprintf("START %s", name),
-			LayerID: digest,
-		})
-	}
-	if hasCompleted && !d.seenComplete[digest] {
-		d.seenComplete[digest] = true
-		status := "DONE"
-		switch {
-		case vErr != "":
-			status = "ERROR: " + vErr
-		case cached:
-			status = "CACHED"
-		}
-		emitBuildEvent(events, runtime.BuildEvent{
-			Kind:    runtime.BuildEventLayer,
-			Message: fmt.Sprintf("%s %s", status, name),
-			LayerID: digest,
-		})
-	}
+	return u, u.digest != "" && u.name != ""
 }
 
-func (d *buildkitTraceDecoder) decodeLog(buf []byte, events chan<- runtime.BuildEvent) {
-	var msg []byte
+// decodeLog parses a VertexLog record. ok is false when the record is
+// malformed or carries no output.
+func decodeLog(buf []byte) (l vertexLogRecord, ok bool) {
 	for len(buf) > 0 {
 		num, typ, n := protowire.ConsumeTag(buf)
 		if n < 0 {
-			return
+			return l, false
 		}
 		buf = buf[n:]
 		switch {
+		case num == 1 && typ == protowire.BytesType:
+			s, m := protowire.ConsumeBytes(buf)
+			if m < 0 {
+				return l, false
+			}
+			l.vertex = string(s)
+			buf = buf[m:]
+		case num == 3 && typ == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(buf)
+			if m < 0 {
+				return l, false
+			}
+			l.stream = int64(v)
+			buf = buf[m:]
 		case num == 4 && typ == protowire.BytesType:
 			s, m := protowire.ConsumeBytes(buf)
 			if m < 0 {
-				return
+				return l, false
 			}
-			msg = s
+			l.msg = s
 			buf = buf[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, buf)
 			if m < 0 {
-				return
+				return l, false
 			}
 			buf = buf[m:]
 		}
 	}
-	if len(msg) == 0 {
+	return l, len(l.msg) > 0
+}
+
+// handleLog appends a VertexLog chunk to its (vertex, stream) buffer,
+// emits every whole line, and keeps the unterminated tail. The tail is
+// emitted at once if the vertex has already completed: no completion
+// will come to flush it.
+func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, events chan<- runtime.BuildEvent) {
+	key := lineKey{vertex: l.vertex, stream: l.stream}
+	data := l.msg
+	if b := d.partial[key]; b != nil {
+		data = append(b.data, data...)
+		delete(d.partial, key)
+	}
+	for {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			break
+		}
+		d.emitLine(key, data[:i], events)
+		data = data[i+1:]
+	}
+	for len(data) > maxLogLineBytes {
+		cut := lineCut(data, maxLogLineBytes)
+		d.emitLine(key, data[:cut], events)
+		data = data[cut:]
+	}
+	if len(data) == 0 {
 		return
 	}
-	for _, line := range strings.Split(strings.TrimRight(string(msg), "\n"), "\n") {
-		if line == "" {
-			continue
-		}
-		emitBuildEvent(events, runtime.BuildEvent{
-			Kind:    runtime.BuildEventLog,
-			Message: line,
-		})
+	if st := d.vertices[l.vertex]; st != nil && st.completed {
+		d.emitLine(key, data, events)
+		return
 	}
+	if len(d.partial) >= maxOpenLineBuffers {
+		d.evictOldest(events)
+	}
+	d.seq++
+	d.partial[key] = &lineBuf{data: bytes.Clone(data), seq: d.seq}
+}
+
+// evictOldest flushes the least recently written partial buffer.
+func (d *buildkitTraceDecoder) evictOldest(events chan<- runtime.BuildEvent) {
+	var (
+		oldest lineKey
+		found  bool
+		minSeq uint64
+	)
+	for k, b := range d.partial {
+		if !found || b.seq < minSeq {
+			oldest, minSeq, found = k, b.seq, true
+		}
+	}
+	if found {
+		d.flushKey(oldest, events)
+	}
+}
+
+// flushVertex emits the unterminated lines of one vertex, stdout
+// before stderr.
+func (d *buildkitTraceDecoder) flushVertex(digest string, events chan<- runtime.BuildEvent) {
+	var keys []lineKey
+	for k := range d.partial {
+		if k.vertex == digest {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].stream < keys[j].stream })
+	for _, k := range keys {
+		d.flushKey(k, events)
+	}
+}
+
+// flush emits every unterminated line, oldest buffer first. Call it at
+// the end of the build.
+func (d *buildkitTraceDecoder) flush(events chan<- runtime.BuildEvent) {
+	keys := make([]lineKey, 0, len(d.partial))
+	for k := range d.partial {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return d.partial[keys[i]].seq < d.partial[keys[j]].seq })
+	for _, k := range keys {
+		d.flushKey(k, events)
+	}
+}
+
+func (d *buildkitTraceDecoder) flushKey(k lineKey, events chan<- runtime.BuildEvent) {
+	b := d.partial[k]
+	if b == nil {
+		return
+	}
+	delete(d.partial, k)
+	d.emitLine(k, b.data, events)
+}
+
+// emitLine emits one line of a vertex's output. Empty lines are
+// dropped, as they always were. A line is at most
+// maxLogLineBytes here: handleLog splits longer tails, and a complete
+// line longer than that is split too.
+func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, events chan<- runtime.BuildEvent) {
+	for len(line) > maxLogLineBytes {
+		cut := lineCut(line, maxLogLineBytes)
+		d.emitLine(k, line[:cut], events)
+		line = line[cut:]
+	}
+	if len(line) == 0 {
+		return
+	}
+	var name string
+	if st := d.vertices[k.vertex]; st != nil {
+		name = st.name
+	}
+	d.emit(events, runtime.BuildEvent{
+		Kind:       runtime.BuildEventLog,
+		Message:    string(line),
+		Stream:     streamName(k.stream),
+		Vertex:     k.vertex,
+		VertexName: name,
+	})
+}
+
+// emit is the decoder's single point of output.
+func (d *buildkitTraceDecoder) emit(events chan<- runtime.BuildEvent, ev runtime.BuildEvent) {
+	emitBuildEvent(events, ev)
+}
+
+// lineCut returns where to split b (len(b) > limit) so the first piece
+// is at most limit bytes and, when b is valid UTF-8, ends on a rune
+// boundary.
+func lineCut(b []byte, limit int) int {
+	for cut := limit; cut > limit-utf8.UTFMax && cut > 0; cut-- {
+		if utf8.RuneStart(b[cut]) {
+			return cut
+		}
+	}
+	return limit
+}
+
+// streamName maps a BuildKit VertexLog stream number to the event
+// stream name. BuildKit uses 1 for stdout and 2 for stderr; anything
+// else is reported as stdout.
+func streamName(stream int64) string {
+	if stream == buildkitStreamStderr {
+		return "stderr"
+	}
+	return "stdout"
 }

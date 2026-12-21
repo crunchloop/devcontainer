@@ -40,8 +40,8 @@ func TestBuildKit_PerVertexEventsEmitted(t *testing.T) {
 	marker := fmt.Sprintf("BUILDKIT_TRACE_PROBE_%d", time.Now().UnixNano())
 	mustWrite(t, filepath.Join(dir, "Dockerfile"), fmt.Sprintf(`
 FROM alpine:3.20
-RUN echo %s
-`, marker))
+RUN echo %s && echo %s_ERR >&2
+`, marker, marker))
 	mustWrite(t, filepath.Join(dir, ".devcontainer", "devcontainer.json"), `{
 		"build": { "dockerfile": "../Dockerfile", "context": ".." }
 	}`)
@@ -51,6 +51,8 @@ RUN echo %s
 		mu              sync.Mutex
 		dockerfileLayer int
 		dockerfileLogs  []string
+		logEvents       []events.BuildLogEvent
+		layerNames      = map[string]string{} // Vertex -> VertexName
 	)
 	consumerDone := make(chan struct{})
 	go func() {
@@ -61,12 +63,16 @@ RUN echo %s
 				if e.Source == events.BuildSourceDockerfile {
 					mu.Lock()
 					dockerfileLayer++
+					if e.Vertex != "" {
+						layerNames[e.Vertex] = e.VertexName
+					}
 					mu.Unlock()
 				}
 			case events.BuildLogEvent:
 				if e.Source == events.BuildSourceDockerfile {
 					mu.Lock()
 					dockerfileLogs = append(dockerfileLogs, e.Line)
+					logEvents = append(logEvents, e)
 					mu.Unlock()
 				}
 			}
@@ -93,6 +99,7 @@ RUN echo %s
 	mu.Lock()
 	gotLayer := dockerfileLayer
 	gotLogs := append([]string(nil), dockerfileLogs...)
+	gotLogEvents := append([]events.BuildLogEvent(nil), logEvents...)
 	mu.Unlock()
 
 	// A 2-step BuildKit graph emits multiple vertex transitions (resolve
@@ -113,5 +120,33 @@ RUN echo %s
 	if !sawMarker {
 		t.Errorf("RUN marker %q missing from %d log events (VertexLog decoder dead?): %v",
 			marker, len(gotLogs), gotLogs)
+	}
+
+	// The RUN step's lines carry its vertex, which joins them to the
+	// step's layer events, and its stderr line is tagged stderr.
+	for _, tc := range []struct{ line, stream string }{
+		{marker, "stdout"},
+		{marker + "_ERR", "stderr"},
+	} {
+		var found *events.BuildLogEvent
+		for i := range gotLogEvents {
+			if gotLogEvents[i].Line == tc.line {
+				found = &gotLogEvents[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Errorf("no whole log line %q", tc.line)
+			continue
+		}
+		if found.Stream != tc.stream {
+			t.Errorf("line %q: Stream = %q, want %q", tc.line, found.Stream, tc.stream)
+		}
+		if found.Vertex == "" || !strings.Contains(found.VertexName, "RUN echo") {
+			t.Errorf("line %q: Vertex = %q, VertexName = %q, want the RUN step", tc.line, found.Vertex, found.VertexName)
+		}
+		if name, ok := layerNames[found.Vertex]; !ok || name != found.VertexName {
+			t.Errorf("line %q: vertex %q has no matching BuildLayerEvent (got name %q)", tc.line, found.Vertex, name)
+		}
 	}
 }

@@ -141,6 +141,9 @@ func streamBuildOutput(ctx context.Context, body io.ReadCloser, events chan<- ru
 	}
 
 	trace := newBuildkitTraceDecoder()
+	// Emit any unterminated BuildKit output however the stream ends: a
+	// failing step's last line is often the one that says why.
+	defer trace.flush(events)
 	dec := json.NewDecoder(body)
 	for {
 		select {

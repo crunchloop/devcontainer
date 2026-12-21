@@ -108,7 +108,13 @@ func (b *eventBus) Close() {
 func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start time.Time) events.Event {
 	switch be.Kind {
 	case runtime.BuildEventLayer, runtime.BuildEventPullProgress:
-		return events.BuildLayerEvent{Source: src, LayerID: be.LayerID, Status: be.Message}
+		return events.BuildLayerEvent{
+			Source:     src,
+			LayerID:    be.LayerID,
+			Status:     be.Message,
+			Vertex:     be.Vertex,
+			VertexName: be.VertexName,
+		}
 	case runtime.BuildEventCompleted:
 		var dur int64
 		if !start.IsZero() {
@@ -116,7 +122,17 @@ func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start ti
 		}
 		return events.BuildCompletedEvent{Source: src, ImageID: be.Digest, DurationMs: dur}
 	default:
-		return events.BuildLogEvent{Source: src, Stream: "stdout", Line: be.Message}
+		stream := be.Stream
+		if stream == "" {
+			stream = "stdout"
+		}
+		return events.BuildLogEvent{
+			Source:     src,
+			Stream:     stream,
+			Line:       be.Message,
+			Vertex:     be.Vertex,
+			VertexName: be.VertexName,
+		}
 	}
 }
 
