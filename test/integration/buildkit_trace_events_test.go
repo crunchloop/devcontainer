@@ -239,8 +239,17 @@ func TestBuildKit_FeatureStepEventsNameFeature(t *testing.T) {
 			}
 		}
 	}
+	if installVertex == "" {
+		// All its layer events dropped: find it from its log lines.
+		for _, l := range logs {
+			if strings.HasSuffix(l.VertexName, "] "+installStep) {
+				installVertex = l.Vertex
+				break
+			}
+		}
+	}
 	if installVertex == "" || otherSteps == 0 {
-		t.Fatalf("feature build layer events: install step seen = %v, %d for other steps; want both", installVertex != "", otherSteps)
+		t.Fatalf("feature build events: install step seen = %v, %d layer events for other steps; want both", installVertex != "", otherSteps)
 	}
 
 	var sawMarker bool

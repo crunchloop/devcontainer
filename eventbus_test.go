@@ -106,7 +106,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 		Stream:     "stderr",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{}, nil)
+	}, src, time.Time{}, "")
 	want := events.BuildLogEvent{
 		Source:     src,
 		Stream:     "stderr",
@@ -119,7 +119,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 	}
 
 	// No stream (classic builder, compose, pulls): stdout, as before.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{}, nil)
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{}, "")
 	if want := (events.BuildLogEvent{Source: src, Stream: "stdout", Line: "Step 1/2"}); got != want {
 		t.Errorf("log event = %+v, want %+v", got, want)
 	}
@@ -134,7 +134,7 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 		LayerID:    "sha256:aaa",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{}, nil)
+	}, src, time.Time{}, "")
 	want := events.BuildLayerEvent{
 		Source:     src,
 		LayerID:    "sha256:aaa",
@@ -147,7 +147,7 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 	}
 
 	// Pull progress carries no vertex.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{}, nil)
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{}, "")
 	if want := (events.BuildLayerEvent{Source: events.BuildSourceImage, LayerID: "abc", Status: "Downloading"}); got != want {
 		t.Errorf("pull event = %+v, want %+v", got, want)
 	}
@@ -175,6 +175,8 @@ func TestFeatureBuildChan_NamesFeatureSteps(t *testing.T) {
 	ch := bus.FeatureBuildChan(stepFeature)
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "START " + installStep, LayerID: "sha256:inst", Vertex: "sha256:inst", VertexName: installStep}
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "installing tool", Stream: "stdout", Vertex: "sha256:inst", VertexName: installStep}
+	// A line of the same vertex that came without its name.
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "unnamed install line", Vertex: "sha256:inst"}
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "DONE " + otherStep, LayerID: "sha256:other", Vertex: "sha256:other", VertexName: otherStep}
 	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "no vertex"}
 
@@ -205,6 +207,7 @@ func TestFeatureBuildChan_NamesFeatureSteps(t *testing.T) {
 	for key, want := range map[string]tag{
 		"START " + installStep: {fb, feature},
 		"installing tool":      {fb, feature},
+		"unnamed install line": {fb, feature},
 		"DONE " + otherStep:    {fb, ""},
 		"no vertex":            {fb, ""},
 		"late install line":    {fb, feature},

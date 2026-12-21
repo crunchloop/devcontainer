@@ -39,9 +39,10 @@ func (BuildStartEvent) EventType() string { return TypeBuildStart }
 // vertex (classic builder output, image pulls).
 //
 // Feature is set when the step installs a Dev Container feature (in a
-// build with Source BuildSourceFeatures): the feature's ID as written in
-// devcontainer.json, e.g. "ghcr.io/devcontainers/features/go:1", or in
-// the dependsOn that pulled it in. It is empty for every other step.
+// BuildKit build with Source BuildSourceFeatures): the feature's ID as
+// written in devcontainer.json, e.g. "ghcr.io/devcontainers/features/go:1",
+// or in the dependsOn that pulled it in. It is empty for every other step,
+// and for output without a BuildKit vertex (classic builder).
 type BuildLogEvent struct {
 	Base
 	Source     BuildSource

@@ -50,6 +50,8 @@ func (b *eventBus) Emit(ev events.Event) {
 // Each call starts a new channel, so a build's source, start time and
 // step mapping stay with its own events: a build's last events, still
 // buffered when the next build starts, keep the build they came from.
+// Events keep their order within a build; a build's last events may be
+// emitted after the next build's first ones.
 // Callers shouldn't close the channel themselves. Call Close at the end
 // of the operation to drain.
 //
@@ -86,8 +88,23 @@ func (b *eventBus) buildChan(source events.BuildSource, stepFeature func(string)
 
 func (b *eventBus) translateLoop(in <-chan runtime.BuildEvent, src events.BuildSource, start time.Time, stepFeature func(string) string) {
 	defer b.wg.Done()
+	// Feature of each install-step vertex seen named, for its events that
+	// come without the name (a log line the decoder emitted before it knew
+	// the vertex's name).
+	vertexFeature := map[string]string{}
 	for be := range in {
-		b.Emit(translateBuildEvent(be, src, start, stepFeature))
+		var feature string
+		if stepFeature != nil {
+			if be.VertexName != "" {
+				feature = stepFeature(be.VertexName)
+				if feature != "" && be.Vertex != "" {
+					vertexFeature[be.Vertex] = feature
+				}
+			} else if be.Vertex != "" {
+				feature = vertexFeature[be.Vertex]
+			}
+		}
+		b.Emit(translateBuildEvent(be, src, start, feature))
 	}
 }
 
@@ -114,13 +131,9 @@ func (b *eventBus) Close() {
 
 // translateBuildEvent maps a runtime.BuildEvent (which has no embedded
 // Base) into the appropriate events.Build* type. The translator does not
-// stamp Base; Emit handles that. stepFeature, when non-nil, names the
-// feature a step installs, from the step's vertex name.
-func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start time.Time, stepFeature func(string) string) events.Event {
-	var feature string
-	if stepFeature != nil && be.VertexName != "" {
-		feature = stepFeature(be.VertexName)
-	}
+// stamp Base; Emit handles that. feature is the ID of the feature the
+// event's step installs, or "".
+func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start time.Time, feature string) events.Event {
 	switch be.Kind {
 	case runtime.BuildEventLayer, runtime.BuildEventPullProgress:
 		return events.BuildLayerEvent{
