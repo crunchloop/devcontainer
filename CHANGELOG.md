@@ -31,6 +31,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty.
   `feature.BuildPlan.StepFeature` maps a BuildKit step name of the
   generated Dockerfile to that ID.
+- **events** — Dropped events are counted and reported. The engine
+  still never blocks on a full events channel, but a consumer can now
+  tell what it missed: `events.BuildCompletedEvent.Dropped` is how many
+  of the build's events were lost on the way, and events lost anywhere
+  else (a failed build's output, a dropped `BuildCompletedEvent`, any
+  other event) are reported by an `events.WarnEvent` with Code
+  `events.WarnCodeEventsDropped` and the count in its new `Dropped`
+  field, sent ahead of the next event that fits or when the operation
+  ends. In the runtime, `runtime.BuildEvent.Dropped` carries the events
+  a `BuildImage`, `PullImage` or `ComposeUp` call dropped, on its next
+  delivered event.
 
 ### Fixed
 

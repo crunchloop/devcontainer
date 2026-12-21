@@ -91,11 +91,12 @@ type ComposePsSpec struct {
 type Runtime interface {
 	// BuildImage builds an image from a build spec and returns its
 	// reference. Build progress is streamed on events (best-effort; events
-	// may be dropped if the channel is full).
+	// may be dropped if the channel is full, and are then counted in
+	// BuildEvent.Dropped).
 	BuildImage(ctx context.Context, spec BuildSpec, events chan<- BuildEvent) (ImageRef, error)
 
 	// PullImage fetches an image from a registry, returning its reference.
-	// Pull progress is streamed on events.
+	// Pull progress is streamed on events, as for BuildImage.
 	PullImage(ctx context.Context, ref string, events chan<- BuildEvent) (ImageRef, error)
 
 	// RunContainer creates a container from a run spec. The container is
@@ -572,6 +573,15 @@ type BuildEvent struct {
 	// in parallel can be told apart by Vertex.
 	Vertex     string
 	VertexName string
+
+	// Dropped is how many events the sender dropped, because the
+	// channel was full, since it last delivered one. Sends never block:
+	// an event that finds the channel full is dropped, and the count
+	// goes out on the next event that fits. Summing Dropped over the
+	// events received counts the events lost, except drops after the
+	// sender's last delivered event (it returned with the channel still
+	// full). Zero when nothing was dropped.
+	Dropped int
 }
 
 type BuildEventKind string

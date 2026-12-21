@@ -118,7 +118,7 @@ func newBuildkitTraceDecoder() *buildkitTraceDecoder {
 // payload. Best-effort: malformed records are silently ignored — the
 // build's authoritative success/failure is reported via the outer
 // JSON-line stream's `error`/`errorDetail` fields, not via aux.
-func (d *buildkitTraceDecoder) handleAux(aux json.RawMessage, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) handleAux(aux json.RawMessage, out *buildEventSender) {
 	var b64 string
 	if err := json.Unmarshal(aux, &b64); err != nil {
 		return
@@ -127,7 +127,7 @@ func (d *buildkitTraceDecoder) handleAux(aux json.RawMessage, events chan<- runt
 	if err != nil {
 		return
 	}
-	d.decodeStatus(raw, events)
+	d.decodeStatus(raw, out)
 }
 
 // decodeStatus parses one StatusResponse and emits its events in this
@@ -136,7 +136,7 @@ func (d *buildkitTraceDecoder) handleAux(aux json.RawMessage, events chan<- runt
 // this order keeps the output between the two layer events, and lets a
 // completion flush the vertex's last unterminated line before its DONE
 // event.
-func (d *buildkitTraceDecoder) decodeStatus(buf []byte, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) decodeStatus(buf []byte, out *buildEventSender) {
 	var (
 		vertexes []vertexUpdate
 		logs     []vertexLogRecord
@@ -183,7 +183,7 @@ parse:
 		st.name = u.name
 		if u.started && !st.started {
 			st.started = true
-			d.emit(events, runtime.BuildEvent{
+			d.emit(out, runtime.BuildEvent{
 				Kind:       runtime.BuildEventLayer,
 				Message:    fmt.Sprintf("START %s", u.name),
 				LayerID:    u.digest,
@@ -193,7 +193,7 @@ parse:
 		}
 	}
 	for _, l := range logs {
-		d.handleLog(l, events)
+		d.handleLog(l, out)
 	}
 	for _, u := range vertexes {
 		st := d.vertex(u.digest)
@@ -201,7 +201,7 @@ parse:
 			continue
 		}
 		st.completed = true
-		d.flushVertex(u.digest, events)
+		d.flushVertex(u.digest, out)
 		status := "DONE"
 		switch {
 		case u.err != "":
@@ -209,7 +209,7 @@ parse:
 		case u.cached:
 			status = "CACHED"
 		}
-		d.emit(events, runtime.BuildEvent{
+		d.emit(out, runtime.BuildEvent{
 			Kind:       runtime.BuildEventLayer,
 			Message:    fmt.Sprintf("%s %s", status, u.name),
 			LayerID:    u.digest,
@@ -338,7 +338,7 @@ func decodeLog(buf []byte) (l vertexLogRecord, ok bool) {
 // emits every whole line, and keeps the unterminated tail. The tail is
 // emitted at once if the vertex has already completed: no completion
 // will come to flush it.
-func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, out *buildEventSender) {
 	key := lineKey{vertex: l.vertex, stream: l.stream}
 	data := l.msg
 	if b := d.partial[key]; b != nil {
@@ -350,30 +350,30 @@ func (d *buildkitTraceDecoder) handleLog(l vertexLogRecord, events chan<- runtim
 		if i < 0 {
 			break
 		}
-		d.emitLine(key, data[:i], events)
+		d.emitLine(key, data[:i], out)
 		data = data[i+1:]
 	}
 	for len(data) > maxLogLineBytes {
 		cut := lineCut(data, maxLogLineBytes)
-		d.emitLine(key, data[:cut], events)
+		d.emitLine(key, data[:cut], out)
 		data = data[cut:]
 	}
 	if len(data) == 0 {
 		return
 	}
 	if st := d.vertices[l.vertex]; st != nil && st.completed {
-		d.emitLine(key, data, events)
+		d.emitLine(key, data, out)
 		return
 	}
 	if len(d.partial) >= maxOpenLineBuffers {
-		d.evictOldest(events)
+		d.evictOldest(out)
 	}
 	d.seq++
 	d.partial[key] = &lineBuf{data: bytes.Clone(data), seq: d.seq}
 }
 
 // evictOldest flushes the least recently written partial buffer.
-func (d *buildkitTraceDecoder) evictOldest(events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) evictOldest(out *buildEventSender) {
 	var (
 		oldest lineKey
 		found  bool
@@ -385,13 +385,13 @@ func (d *buildkitTraceDecoder) evictOldest(events chan<- runtime.BuildEvent) {
 		}
 	}
 	if found {
-		d.flushKey(oldest, events)
+		d.flushKey(oldest, out)
 	}
 }
 
 // flushVertex emits the unterminated lines of one vertex, stdout
 // before stderr.
-func (d *buildkitTraceDecoder) flushVertex(digest string, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) flushVertex(digest string, out *buildEventSender) {
 	var keys []lineKey
 	for k := range d.partial {
 		if k.vertex == digest {
@@ -400,40 +400,40 @@ func (d *buildkitTraceDecoder) flushVertex(digest string, events chan<- runtime.
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].stream < keys[j].stream })
 	for _, k := range keys {
-		d.flushKey(k, events)
+		d.flushKey(k, out)
 	}
 }
 
 // flush emits every unterminated line, oldest buffer first. Call it at
 // the end of the build.
-func (d *buildkitTraceDecoder) flush(events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) flush(out *buildEventSender) {
 	keys := make([]lineKey, 0, len(d.partial))
 	for k := range d.partial {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool { return d.partial[keys[i]].seq < d.partial[keys[j]].seq })
 	for _, k := range keys {
-		d.flushKey(k, events)
+		d.flushKey(k, out)
 	}
 }
 
-func (d *buildkitTraceDecoder) flushKey(k lineKey, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) flushKey(k lineKey, out *buildEventSender) {
 	b := d.partial[k]
 	if b == nil {
 		return
 	}
 	delete(d.partial, k)
-	d.emitLine(k, b.data, events)
+	d.emitLine(k, b.data, out)
 }
 
 // emitLine emits one line of a vertex's output. Empty lines are
 // dropped, as they always were. A line is at most
 // maxLogLineBytes here: handleLog splits longer tails, and a complete
 // line longer than that is split too.
-func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, events chan<- runtime.BuildEvent) {
+func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, out *buildEventSender) {
 	for len(line) > maxLogLineBytes {
 		cut := lineCut(line, maxLogLineBytes)
-		d.emitLine(k, line[:cut], events)
+		d.emitLine(k, line[:cut], out)
 		line = line[cut:]
 	}
 	if len(line) == 0 {
@@ -443,7 +443,7 @@ func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, events chan<- ru
 	if st := d.vertices[k.vertex]; st != nil {
 		name = st.name
 	}
-	d.emit(events, runtime.BuildEvent{
+	d.emit(out, runtime.BuildEvent{
 		Kind:       runtime.BuildEventLog,
 		Message:    string(line),
 		Stream:     streamName(k.stream),
@@ -453,8 +453,8 @@ func (d *buildkitTraceDecoder) emitLine(k lineKey, line []byte, events chan<- ru
 }
 
 // emit is the decoder's single point of output.
-func (d *buildkitTraceDecoder) emit(events chan<- runtime.BuildEvent, ev runtime.BuildEvent) {
-	emitBuildEvent(events, ev)
+func (d *buildkitTraceDecoder) emit(out *buildEventSender, ev runtime.BuildEvent) {
+	out.send(ev)
 }
 
 // lineCut returns where to split b (len(b) > limit) so the first piece

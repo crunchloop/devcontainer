@@ -29,8 +29,9 @@ import (
 // it. Implements runtime.Runtime.BuildImage.
 //
 // Streaming progress messages are mapped onto the events channel as
-// runtime.BuildEvents (drop-on-full). Build failures surface as a
-// non-nil error including any structured error returned by the daemon.
+// runtime.BuildEvents (drop-on-full; the drops are counted in
+// BuildEvent.Dropped). Build failures surface as a non-nil error
+// including any structured error returned by the daemon.
 //
 // BuildKit is required. The classic builder synthesizes one
 // intermediate container per Dockerfile step and routes every
@@ -47,6 +48,9 @@ func (r *Runtime) BuildImage(ctx context.Context, spec runtime.BuildSpec, events
 	if spec.Tag == "" {
 		return runtime.ImageRef{}, fmt.Errorf("BuildImage: spec.Tag required")
 	}
+	// One sender for the whole call, pre-pulls included, so every drop
+	// is reported on a later event of the same call.
+	out := newBuildEventSender(events)
 
 	// Bound and read the Dockerfile before anything else: a refused
 	// path fails here, before the context is tarred or the daemon is
@@ -78,7 +82,7 @@ func (r *Runtime) BuildImage(ctx context.Context, spec runtime.BuildSpec, events
 	// (which is unaffected by the session requirement) seeds the local
 	// store; BuildKit then picks up the cached manifest instead of
 	// reaching for the registry.
-	prePullBaseImages(ctx, r, dockerfileBody, spec.Args, events)
+	prePullBaseImages(ctx, r, dockerfileBody, spec.Args, out)
 
 	res, err := r.api.ImageBuild(ctx, pr, client.ImageBuildOptions{
 		Dockerfile: dockerfile,
@@ -94,7 +98,7 @@ func (r *Runtime) BuildImage(ctx context.Context, spec runtime.BuildSpec, events
 		return runtime.ImageRef{}, fmt.Errorf("ImageBuild: %w", err)
 	}
 
-	if err := streamBuildOutput(ctx, res.Body, events); err != nil {
+	if err := streamBuildOutput(ctx, res.Body, out); err != nil {
 		return runtime.ImageRef{}, err
 	}
 
@@ -103,7 +107,7 @@ func (r *Runtime) BuildImage(ctx context.Context, spec runtime.BuildSpec, events
 	if err != nil {
 		return runtime.ImageRef{}, fmt.Errorf("ImageInspect %s: %w", spec.Tag, err)
 	}
-	emitBuildEvent(events, runtime.BuildEvent{
+	out.send(runtime.BuildEvent{
 		Kind:   runtime.BuildEventCompleted,
 		Digest: inspectRes.ID,
 	})
@@ -126,7 +130,7 @@ func (r *Runtime) BuildImage(ctx context.Context, spec runtime.BuildSpec, events
 //     payload is decoded by buildkitTraceDecoder via protowire — no
 //     dependency on github.com/moby/buildkit. See buildkit_trace.go
 //     for the subset of the StatusResponse schema we parse.
-func streamBuildOutput(ctx context.Context, body io.ReadCloser, events chan<- runtime.BuildEvent) error {
+func streamBuildOutput(ctx context.Context, body io.ReadCloser, out *buildEventSender) error {
 	defer body.Close()
 
 	type buildMsg struct {
@@ -143,7 +147,7 @@ func streamBuildOutput(ctx context.Context, body io.ReadCloser, events chan<- ru
 	trace := newBuildkitTraceDecoder()
 	// Emit any unterminated BuildKit output however the stream ends: a
 	// failing step's last line is often the one that says why.
-	defer trace.flush(events)
+	defer trace.flush(out)
 	dec := json.NewDecoder(body)
 	for {
 		select {
@@ -165,19 +169,19 @@ func streamBuildOutput(ctx context.Context, body io.ReadCloser, events chan<- ru
 			return fmt.Errorf("build failed: %s", msg.Error)
 		}
 		if line := strings.TrimRight(msg.Stream, "\n"); line != "" {
-			emitBuildEvent(events, runtime.BuildEvent{
+			out.send(runtime.BuildEvent{
 				Kind:    runtime.BuildEventLog,
 				Message: line,
 			})
 		}
 		if msg.Status != "" {
-			emitBuildEvent(events, runtime.BuildEvent{
+			out.send(runtime.BuildEvent{
 				Kind:    runtime.BuildEventLayer,
 				Message: msg.Status,
 			})
 		}
 		if msg.ID == "moby.buildkit.trace" && len(msg.Aux) > 0 {
-			trace.handleAux(msg.Aux, events)
+			trace.handleAux(msg.Aux, out)
 		}
 	}
 }
@@ -498,7 +502,7 @@ func tarDirectory(dir string, extra *tarFile, w io.Writer) error {
 // anonymous registry access when no session is attached, so this only
 // changes the outcome on older engines; there it is what makes public
 // images resolvable at all.
-func prePullBaseImages(ctx context.Context, r *Runtime, df []byte, buildArgs map[string]string, events chan<- runtime.BuildEvent) {
+func prePullBaseImages(ctx context.Context, r *Runtime, df []byte, buildArgs map[string]string, out *buildEventSender) {
 	if df == nil {
 		return
 	}
@@ -510,7 +514,7 @@ func prePullBaseImages(ctx context.Context, r *Runtime, df []byte, buildArgs map
 		if _, err := r.api.ImageInspect(ctx, ref); err == nil {
 			continue
 		}
-		_, _ = r.PullImage(ctx, ref, events)
+		_, _ = r.pullImage(ctx, ref, out)
 	}
 }
 

@@ -75,11 +75,25 @@ type BuildLayerEvent struct {
 func (BuildLayerEvent) EventType() string { return TypeBuildLayer }
 
 // BuildCompletedEvent fires when the build/pull completes successfully.
+//
+// Dropped is how many of the build's events the caller's channel did
+// not receive because a channel on the way was full: build output is
+// dropped rather than block the build on a slow consumer. It counts
+// the events since the build started or since the build's previous
+// BuildCompletedEvent (a build that pulls its base images first gets
+// one per pull), and is zero when the consumer kept up. Drops this
+// event cannot report (a build that fails before completing, or a
+// BuildCompletedEvent that is dropped itself) are reported by a
+// WarnEvent with Code WarnCodeEventsDropped instead. One case goes
+// uncounted: events the runtime drops at the very end of a build,
+// while the engine's internal buffer is still full, have no later
+// event to carry their count (see runtime.BuildEvent.Dropped).
 type BuildCompletedEvent struct {
 	Base
 	Source     BuildSource
 	ImageID    string
 	DurationMs int64
+	Dropped    int
 }
 
 func (BuildCompletedEvent) EventType() string { return TypeBuildCompleted }

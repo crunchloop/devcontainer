@@ -146,8 +146,9 @@ func (r *Runtime) ComposeContainerID(ctx context.Context, spec runtime.ComposePs
 }
 
 // runCompose executes the compose subcommand and streams stdout/stderr
-// lines as BuildEvents (best-effort, drop-on-full). Non-zero exit
-// becomes a *ComposeFailedError carrying captured stderr.
+// lines as BuildEvents (best-effort, drop-on-full; drops are counted in
+// BuildEvent.Dropped). Non-zero exit becomes a *ComposeFailedError
+// carrying captured stderr.
 func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir string, events chan<- runtime.BuildEvent) error {
 	cmd := exec.CommandContext(ctx, composeBin, args...)
 	if workingDir != "" {
@@ -168,6 +169,7 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 	}
 
 	// Stream stdout lines to events while the process runs.
+	out := newBuildEventSender(events) // used only by the goroutine below
 	doneStdout := make(chan struct{})
 	var emitted atomic.Int32
 	go func() {
@@ -185,7 +187,7 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 					}
 					line := strings.TrimRight(string(buf[:nl]), "\r")
 					buf = buf[nl+1:]
-					emitComposeEvent(events, line)
+					emitComposeEvent(out, line)
 					emitted.Add(1)
 				}
 			}
@@ -194,7 +196,7 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 			}
 		}
 		if len(buf) > 0 {
-			emitComposeEvent(events, strings.TrimRight(string(buf), "\r"))
+			emitComposeEvent(out, strings.TrimRight(string(buf), "\r"))
 		}
 	}()
 
@@ -207,14 +209,11 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 	return nil
 }
 
-func emitComposeEvent(events chan<- runtime.BuildEvent, line string) {
-	if events == nil || line == "" {
+func emitComposeEvent(out *buildEventSender, line string) {
+	if line == "" {
 		return
 	}
-	select {
-	case events <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: line}:
-	default:
-	}
+	out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: line})
 }
 
 func composeFailedFromExitErr(args []string, err error, stderr *bytes.Buffer) error {

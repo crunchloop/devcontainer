@@ -65,7 +65,8 @@ type UpOptions struct {
 	// Events optionally receives structured engine events for the duration
 	// of this Up call (config resolved, feature resolve, build/pull
 	// progress, container lifecycle, spec lifecycle phases). Drop-on-full;
-	// the engine never blocks on send. See package events for the type
+	// the engine never blocks on send, and reports what it dropped (see
+	// events.WarnCodeEventsDropped). See package events for the type
 	// surface (experimental until v1.0.0).
 	//
 	// Ownership: the caller owns the channel. The engine only writes —

@@ -10,6 +10,12 @@ import (
 )
 
 func (r *Runtime) PullImage(ctx context.Context, ref string, events chan<- runtime.BuildEvent) (runtime.ImageRef, error) {
+	return r.pullImage(ctx, ref, newBuildEventSender(events))
+}
+
+// pullImage is PullImage sending through out, so a pull that is part of
+// a build counts its drops with the build's other events.
+func (r *Runtime) pullImage(ctx context.Context, ref string, out *buildEventSender) (runtime.ImageRef, error) {
 	resp, err := r.api.ImagePull(ctx, ref, client.ImagePullOptions{})
 	if err != nil {
 		if isImageNotFound(err) {
@@ -29,7 +35,7 @@ func (r *Runtime) PullImage(ctx context.Context, ref string, events chan<- runti
 		if msg.Error != nil {
 			return runtime.ImageRef{}, fmt.Errorf("pull failed: %s", msg.Error.Message)
 		}
-		emitBuildEvent(events, runtime.BuildEvent{
+		out.send(runtime.BuildEvent{
 			Kind:    runtime.BuildEventPullProgress,
 			Message: msg.Status,
 			LayerID: msg.ID,
@@ -42,7 +48,7 @@ func (r *Runtime) PullImage(ctx context.Context, ref string, events chan<- runti
 	if err != nil {
 		return runtime.ImageRef{}, fmt.Errorf("ImageInspect %s: %w", ref, err)
 	}
-	emitBuildEvent(events, runtime.BuildEvent{
+	out.send(runtime.BuildEvent{
 		Kind:   runtime.BuildEventCompleted,
 		Digest: inspectRes.ID,
 	})
@@ -52,15 +58,29 @@ func (r *Runtime) PullImage(ctx context.Context, ref string, events chan<- runti
 	}, nil
 }
 
-// emitBuildEvent sends an event to events if the channel is non-nil and
-// has buffer space. We deliberately drop on full to keep the runtime
-// non-blocking when the consumer isn't keeping up.
-func emitBuildEvent(events chan<- runtime.BuildEvent, ev runtime.BuildEvent) {
-	if events == nil {
+// buildEventSender sends one runtime call's BuildEvents to the caller's
+// channel without ever blocking. An event that finds the channel full
+// is dropped and counted, and the count goes out in the Dropped field
+// of the next event that fits. Not safe for concurrent use; a nil
+// sender, or one with a nil channel, discards everything.
+type buildEventSender struct {
+	ch      chan<- runtime.BuildEvent
+	dropped int
+}
+
+func newBuildEventSender(ch chan<- runtime.BuildEvent) *buildEventSender {
+	return &buildEventSender{ch: ch}
+}
+
+func (s *buildEventSender) send(ev runtime.BuildEvent) {
+	if s == nil || s.ch == nil {
 		return
 	}
+	ev.Dropped = s.dropped
 	select {
-	case events <- ev:
+	case s.ch <- ev:
+		s.dropped = 0
 	default:
+		s.dropped++
 	}
 }
