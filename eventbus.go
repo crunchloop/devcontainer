@@ -19,12 +19,13 @@ type eventBus struct {
 	emitter *events.Emitter
 	out     chan<- events.Event
 
-	mu         sync.Mutex
-	buildCh    chan runtime.BuildEvent // lazily started
-	buildSrc   events.BuildSource      // current build source, attached to translated events
-	buildStart time.Time               // start of the current build, stamped on BuildCompletedEvent
-	wg         sync.WaitGroup          // build translator goroutine
-	closed     bool
+	mu          sync.Mutex
+	buildCh     chan runtime.BuildEvent // lazily started
+	buildSrc    events.BuildSource      // current build source, attached to translated events
+	buildStart  time.Time               // start of the current build, stamped on BuildCompletedEvent
+	stepFeature func(string) string     // current build's step name -> feature ID; nil but in the feature build
+	wg          sync.WaitGroup          // build translator goroutine
+	closed      bool
 }
 
 func newEventBus(emitter *events.Emitter, out chan<- events.Event) *eventBus {
@@ -53,12 +54,25 @@ func (b *eventBus) Emit(ev events.Event) {
 //
 // If out is nil, returns nil — runtime methods skip the channel write.
 func (b *eventBus) BuildChan(source events.BuildSource) chan<- runtime.BuildEvent {
+	return b.buildChan(source, nil)
+}
+
+// FeatureBuildChan is BuildChan for the build that installs features.
+// stepFeature maps a BuildKit step name to the ID of the feature the
+// step installs ("" for other steps); its result fills Feature on the
+// build's BuildLogEvents and BuildLayerEvents.
+func (b *eventBus) FeatureBuildChan(stepFeature func(stepName string) string) chan<- runtime.BuildEvent {
+	return b.buildChan(events.BuildSourceFeatures, stepFeature)
+}
+
+func (b *eventBus) buildChan(source events.BuildSource, stepFeature func(string) string) chan<- runtime.BuildEvent {
 	if b == nil || b.out == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.buildSrc = source
+	b.stepFeature = stepFeature
 	// Reset on every call (including same-source re-entry) so each build's
 	// DurationMs reflects its own wall-clock, not the first build's start.
 	b.buildStart = time.Now()
@@ -77,8 +91,9 @@ func (b *eventBus) translateLoop(in <-chan runtime.BuildEvent) {
 		b.mu.Lock()
 		src := b.buildSrc
 		start := b.buildStart
+		stepFeature := b.stepFeature
 		b.mu.Unlock()
-		b.Emit(translateBuildEvent(be, src, start))
+		b.Emit(translateBuildEvent(be, src, start, stepFeature))
 	}
 }
 
@@ -104,8 +119,13 @@ func (b *eventBus) Close() {
 
 // translateBuildEvent maps a runtime.BuildEvent (which has no embedded
 // Base) into the appropriate events.Build* type. The translator does not
-// stamp Base; Emit handles that.
-func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start time.Time) events.Event {
+// stamp Base; Emit handles that. stepFeature, when non-nil, names the
+// feature a step installs, from the step's vertex name.
+func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start time.Time, stepFeature func(string) string) events.Event {
+	var feature string
+	if stepFeature != nil && be.VertexName != "" {
+		feature = stepFeature(be.VertexName)
+	}
 	switch be.Kind {
 	case runtime.BuildEventLayer, runtime.BuildEventPullProgress:
 		return events.BuildLayerEvent{
@@ -114,6 +134,7 @@ func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start ti
 			Status:     be.Message,
 			Vertex:     be.Vertex,
 			VertexName: be.VertexName,
+			Feature:    feature,
 		}
 	case runtime.BuildEventCompleted:
 		var dur int64
@@ -132,6 +153,7 @@ func translateBuildEvent(be runtime.BuildEvent, src events.BuildSource, start ti
 			Line:       be.Message,
 			Vertex:     be.Vertex,
 			VertexName: be.VertexName,
+			Feature:    feature,
 		}
 	}
 }

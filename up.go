@@ -1566,7 +1566,7 @@ func (e *Engine) layerFeatures(ctx context.Context, cfg *config.ResolvedConfig, 
 		CacheFrom: cacheFrom,
 		NoCache:   noCache,
 		Platform:  platform,
-	}, opts.bus.BuildChan(events.BuildSourceFeatures))
+	}, opts.bus.FeatureBuildChan(plan.StepFeature))
 	if err != nil {
 		return "", nil, fmt.Errorf("build feature-extended image: %w", err)
 	}

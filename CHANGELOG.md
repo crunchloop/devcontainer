@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when stages run in parallel; `runtime.BuildEvent` gains `Stream`,
   `Vertex` and `VertexName` to carry them. Classic builder output and
   image pulls leave them empty.
+- **events** — Feature install steps say which feature they install.
+  In the feature build, `events.BuildLogEvent` and
+  `events.BuildLayerEvent` of a step that installs a feature carry
+  `Feature`: its ID as written in `devcontainer.json` (e.g.
+  `ghcr.io/devcontainers/features/go:1`), or in the `dependsOn` that
+  pulled it in. Every other step leaves it empty.
+  `feature.BuildPlan.StepFeature` maps a BuildKit step name of the
+  generated Dockerfile to that ID.
 
 ### Fixed
 

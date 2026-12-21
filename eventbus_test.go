@@ -108,7 +108,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 		Stream:     "stderr",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{})
+	}, src, time.Time{}, nil)
 	want := events.BuildLogEvent{
 		Source:     src,
 		Stream:     "stderr",
@@ -121,7 +121,7 @@ func TestTranslateBuildEvent_LogStreamAndVertex(t *testing.T) {
 	}
 
 	// No stream (classic builder, compose, pulls): stdout, as before.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{})
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "Step 1/2"}, src, time.Time{}, nil)
 	if want := (events.BuildLogEvent{Source: src, Stream: "stdout", Line: "Step 1/2"}); got != want {
 		t.Errorf("log event = %+v, want %+v", got, want)
 	}
@@ -136,7 +136,7 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 		LayerID:    "sha256:aaa",
 		Vertex:     "sha256:aaa",
 		VertexName: "[1/1] RUN make",
-	}, src, time.Time{})
+	}, src, time.Time{}, nil)
 	want := events.BuildLayerEvent{
 		Source:     src,
 		LayerID:    "sha256:aaa",
@@ -149,8 +149,91 @@ func TestTranslateBuildEvent_LayerVertex(t *testing.T) {
 	}
 
 	// Pull progress carries no vertex.
-	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{})
+	got = translateBuildEvent(runtime.BuildEvent{Kind: runtime.BuildEventPullProgress, Message: "Downloading", LayerID: "abc"}, events.BuildSourceImage, time.Time{}, nil)
 	if want := (events.BuildLayerEvent{Source: events.BuildSourceImage, LayerID: "abc", Status: "Downloading"}); got != want {
 		t.Errorf("pull event = %+v, want %+v", got, want)
+	}
+}
+
+// TestFeatureBuildChan_NamesFeatureSteps: in the feature build, log and
+// layer events of a step that installs a feature carry the feature's ID;
+// other steps' events, and a later build on the same bus, carry none.
+func TestFeatureBuildChan_NamesFeatureSteps(t *testing.T) {
+	out := make(chan events.Event, 32)
+	bus := newEventBus(events.NewEmitter(nil), out)
+
+	const (
+		installStep = "[devcontainer_target 4/6] RUN cd /tmp/dc-features/0 && chmod +x ./run.sh && ./run.sh"
+		otherStep   = "[devcontainer_target 2/6] RUN chmod -R 0755 /tmp/dc-features"
+		feature     = "ghcr.io/example/features/tool:1"
+	)
+	stepFeature := func(name string) string {
+		if name == installStep {
+			return feature
+		}
+		return ""
+	}
+
+	ch := bus.FeatureBuildChan(stepFeature)
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "START " + installStep, LayerID: "sha256:inst", Vertex: "sha256:inst", VertexName: installStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "installing tool", Stream: "stdout", Vertex: "sha256:inst", VertexName: installStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLayer, Message: "DONE " + otherStep, LayerID: "sha256:other", Vertex: "sha256:other", VertexName: otherStep}
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "no vertex"}
+	seen := collectUntilCompleted(t, ch, out, "sha256:features")
+
+	// A later build on the same bus maps no steps, even one named alike.
+	ch = bus.BuildChan(events.BuildSourceDockerfile)
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "same name", Vertex: "sha256:df", VertexName: installStep}
+	bus.Close()
+	close(out)
+	for ev := range out {
+		seen = append(seen, ev)
+	}
+
+	got := map[string]string{} // Line or Status -> Feature
+	for _, ev := range seen {
+		switch e := ev.(type) {
+		case events.BuildLogEvent:
+			got[e.Line] = e.Feature
+		case events.BuildLayerEvent:
+			got[e.Status] = e.Feature
+		}
+	}
+	for key, want := range map[string]string{
+		"START " + installStep: feature,
+		"installing tool":      feature,
+		"DONE " + otherStep:    "",
+		"no vertex":            "",
+		"same name":            "",
+	} {
+		f, ok := got[key]
+		if !ok {
+			t.Errorf("no event %q", key)
+			continue
+		}
+		if f != want {
+			t.Errorf("event %q: Feature = %q, want %q", key, f, want)
+		}
+	}
+}
+
+// collectUntilCompleted sends a completion with digest on ch and returns
+// every event the bus emits up to it, so the build's events have all been
+// translated before the next BuildChan call.
+func collectUntilCompleted(t *testing.T, ch chan<- runtime.BuildEvent, out <-chan events.Event, digest string) []events.Event {
+	t.Helper()
+	ch <- runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: digest}
+	var seen []events.Event
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case ev := <-out:
+			if e, ok := ev.(events.BuildCompletedEvent); ok && e.ImageID == digest {
+				return seen
+			}
+			seen = append(seen, ev)
+		case <-deadline:
+			t.Fatalf("timed out waiting for BuildCompletedEvent %s", digest)
+		}
 	}
 }

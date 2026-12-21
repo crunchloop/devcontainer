@@ -150,3 +150,105 @@ RUN echo %s && echo %s_ERR >&2
 		}
 	}
 }
+
+// TestBuildKit_FeatureStepEventsNameFeature asserts that the log and layer
+// events of a feature's install step carry the feature's ID as written in
+// devcontainer.json, and that the feature build's other steps carry none.
+// The install script prints a per-run marker, so its step can't be
+// satisfied from cache.
+func TestBuildKit_FeatureStepEventsNameFeature(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	eng, rt := newEngine(t)
+	defer rt.Close()
+
+	const featureID = "./marker-feature"
+	dir := t.TempDir()
+	marker := fmt.Sprintf("FEATURE_STEP_PROBE_%d", time.Now().UnixNano())
+	mustWrite(t, filepath.Join(dir, ".devcontainer", "devcontainer.json"), fmt.Sprintf(`{
+		"image": %q,
+		"features": { %q: {} }
+	}`, testImage, featureID))
+	featureDir := filepath.Join(dir, ".devcontainer", "marker-feature")
+	mustWrite(t, filepath.Join(featureDir, "devcontainer-feature.json"), `{
+		"id": "marker-feature",
+		"version": "1.0.0"
+	}`)
+	mustWrite(t, filepath.Join(featureDir, "install.sh"), fmt.Sprintf("#!/bin/sh\nset -e\necho %s\n", marker))
+
+	evCh := make(chan events.Event, 1024)
+	var (
+		mu     sync.Mutex
+		logs   []events.BuildLogEvent
+		layers []events.BuildLayerEvent
+	)
+	consumerDone := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		for ev := range evCh {
+			mu.Lock()
+			switch e := ev.(type) {
+			case events.BuildLogEvent:
+				if e.Source == events.BuildSourceFeatures {
+					logs = append(logs, e)
+				}
+			case events.BuildLayerEvent:
+				if e.Source == events.BuildSourceFeatures {
+					layers = append(layers, e)
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	wsObj, err := eng.Up(ctx, devcontainer.UpOptions{
+		LocalWorkspaceFolder: dir,
+		Recreate:             true,
+		SkipLifecycle:        true,
+		Events:               evCh,
+	})
+	close(evCh)
+	<-consumerDone
+	if err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	defer func() { _ = eng.Down(context.Background(), wsObj, devcontainer.DownOptions{Remove: true}) }()
+
+	var markerLine *events.BuildLogEvent
+	for i := range logs {
+		if logs[i].Line == marker {
+			markerLine = &logs[i]
+			break
+		}
+	}
+	if markerLine == nil {
+		t.Fatalf("install script output %q missing from %d feature build log events", marker, len(logs))
+	}
+	if markerLine.Feature != featureID {
+		t.Errorf("install step log line: Feature = %q, want %q (VertexName %q)", markerLine.Feature, featureID, markerLine.VertexName)
+	}
+
+	var installLayers, otherLayers int
+	for _, l := range layers {
+		switch {
+		case l.Vertex == markerLine.Vertex:
+			installLayers++
+			if l.Feature != featureID {
+				t.Errorf("install step layer event %q: Feature = %q, want %q", l.Status, l.Feature, featureID)
+			}
+		case l.Vertex != "":
+			otherLayers++
+			if l.Feature != "" {
+				t.Errorf("step %q: Feature = %q, want none", l.VertexName, l.Feature)
+			}
+		}
+	}
+	if installLayers == 0 || otherLayers == 0 {
+		t.Errorf("feature build layer events: %d for the install step, %d for other steps; want both > 0", installLayers, otherLayers)
+	}
+}

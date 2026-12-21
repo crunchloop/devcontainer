@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -510,6 +511,90 @@ func TestPasswdHome_RunsInSh(t *testing.T) {
 		}
 		if strings.TrimSpace(string(got)) != want {
 			t.Errorf("%s: got %q, want %q", user, strings.TrimSpace(string(got)), want)
+		}
+	}
+}
+
+// TestStepFeature_GeneratedSteps names every RUN step of a generated
+// Dockerfile the way BuildKit does ("[<stage> <n>/<total>] <instruction>")
+// and checks that exactly the install steps map to their feature.
+func TestStepFeature_GeneratedSteps(t *testing.T) {
+	local := fixtureFeature(t, "local", "1.0")
+	local.Ref = "./local-feature"
+	already := fixtureFeature(t, "git", "1.0")
+	already.AlreadyInstalled = true
+	plan := BuildPlan{
+		BaseImage: "alpine:3.20",
+		Features: []config.ResolvedFeature{
+			already,
+			fixtureFeature(t, "go", "1"),
+			local,
+		},
+	}
+	df, err := generateDockerfile(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]string{
+		"RUN cd /tmp/dc-features/1 && chmod +x ./run.sh && ./run.sh": "ghcr.io/test/go:1",
+		"RUN cd /tmp/dc-features/2 && chmod +x ./run.sh && ./run.sh": "./local-feature",
+	}
+	var runs, installs int
+	for _, line := range strings.Split(df, "\n") {
+		if !strings.HasPrefix(line, "RUN ") {
+			continue
+		}
+		runs++
+		name := "[devcontainer_target " + strconv.Itoa(runs+2) + "/9] " + line
+		got := plan.StepFeature(name)
+		if got != want[line] {
+			t.Errorf("StepFeature(%q) = %q, want %q", name, got, want[line])
+		}
+		if got != "" {
+			installs++
+		}
+	}
+	if installs != len(want) {
+		t.Errorf("%d install steps recognized, want %d:\n%s", installs, len(want), df)
+	}
+}
+
+func TestStepFeature(t *testing.T) {
+	already := fixtureFeature(t, "git", "1.0")
+	already.AlreadyInstalled = true
+	plan := BuildPlan{Features: []config.ResolvedFeature{
+		fixtureFeature(t, "go", "1"),
+		already,
+	}}
+	install := func(i string) string {
+		return "RUN cd /tmp/dc-features/" + i + " && chmod +x ./run.sh && ./run.sh"
+	}
+	for _, tc := range []struct{ name, want string }{
+		{"[devcontainer_target 4/7] " + install("0"), "ghcr.io/test/go:1"},
+		{"[4/7] " + install("0"), "ghcr.io/test/go:1"},
+		{install("0"), "ghcr.io/test/go:1"},
+		{"", ""},
+		{"[internal] load metadata for docker.io/library/alpine:3.20", ""},
+		{"[devcontainer_target 2/7] RUN chmod -R 0755 /tmp/dc-features", ""},
+		{"[devcontainer_target 1/7] COPY ./build-context/ /tmp/dc-features/", ""},
+		// Already installed: the generated Dockerfile has no such step.
+		{"[devcontainer_target 4/7] " + install("1"), ""},
+		// Out of range and malformed indexes.
+		{install("2"), ""},
+		{install("-1"), ""},
+		{install("+0"), ""},
+		{install("00"), ""},
+		{"RUN cd /tmp/dc-features/0", ""},
+		{"RUN cd /tmp/dc-features/0 && ./run.sh", ""},
+		{install("0") + " && echo extra", ""},
+		// The instruction must be the whole name after the prefix.
+		{"[devcontainer_target 4/7]  " + install("0"), ""},
+		{"[unterminated " + install("0"), ""},
+		{"RUN echo " + install("0"), ""},
+	} {
+		if got := plan.StepFeature(tc.name); got != tc.want {
+			t.Errorf("StepFeature(%q) = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }
