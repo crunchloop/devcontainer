@@ -1,6 +1,7 @@
 package devcontainer
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -15,9 +16,18 @@ import (
 //
 // A nil bus is valid and silently discards all emissions and build events;
 // callers don't need to nil-check before Emit / BuildChan.
+//
+// Sends to out never block, so a slow caller loses events. The bus
+// counts them: a build's lost events go on its BuildCompletedEvent
+// (Dropped), and the rest are owed to the caller in a WarnEvent
+// (events.WarnCodeEventsDropped) sent ahead of the next event that
+// fits, or by Close.
 type eventBus struct {
 	emitter *events.Emitter
 	out     chan<- events.Event
+
+	sendMu sync.Mutex // orders the drop report ahead of the event sent after it
+	lost   int        // events dropped and not yet reported; guarded by sendMu
 
 	switchMu sync.Mutex // serializes buildChan and Close
 	mu       sync.Mutex
@@ -32,16 +42,60 @@ func newEventBus(emitter *events.Emitter, out chan<- events.Event) *eventBus {
 }
 
 // Emit stamps ev's Base via the engine emitter and forwards it to the
-// caller channel (non-blocking; drops if full or out == nil).
+// caller channel (non-blocking; drops if full or out == nil). A drop
+// is counted and reported by a later WarnEvent.
 func (b *eventBus) Emit(ev events.Event) {
 	if b == nil || b.out == nil {
 		return
 	}
+	if !b.send(ev) {
+		b.addLost(1)
+	}
+}
+
+// send stamps ev and sends it to out without blocking, first sending
+// the report of earlier drops if one is owed. It reports whether ev
+// was sent; a drop of ev is not counted here.
+func (b *eventBus) send(ev events.Event) bool {
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
+	b.reportLostLocked()
 	stamped, ok := withStamp(ev, b.emitter.Stamp())
 	if !ok {
+		return true // not an event the bus surfaces: nothing was lost
+	}
+	return events.Send(b.out, stamped)
+}
+
+// addLost counts n dropped events and tries to report them at once.
+func (b *eventBus) addLost(n int) {
+	if n <= 0 {
 		return
 	}
-	events.Send(b.out, stamped)
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
+	b.lost += n
+	b.reportLostLocked()
+}
+
+// reportLostLocked sends the WarnEvent for the events lost so far, if
+// any, and clears the count once it is sent. Caller holds sendMu.
+func (b *eventBus) reportLostLocked() {
+	if b.lost == 0 {
+		return
+	}
+	noun := "events"
+	if b.lost == 1 {
+		noun = "event"
+	}
+	warn, _ := withStamp(events.WarnEvent{
+		Code:    events.WarnCodeEventsDropped,
+		Message: fmt.Sprintf("%d %s dropped: the events channel was full", b.lost, noun),
+		Dropped: b.lost,
+	}, b.emitter.Stamp())
+	if events.Send(b.out, warn) {
+		b.lost = 0
+	}
 }
 
 // BuildChan returns a channel that runtime methods can write
@@ -116,9 +170,21 @@ func (b *eventBus) translateLoop(in <-chan runtime.BuildEvent) {
 		// Feature of each install-step vertex of the current build seen
 		// named, for its events that come without the name.
 		vertexFeature map[string]string
+		// Events of the current build lost on the way to the caller
+		// (dropped by the runtime, reported in BuildEvent.Dropped, or
+		// by the bus) and not yet reported.
+		dropped int
 	)
+	// endBuild hands the current build's unreported drops to the bus's
+	// WarnEvent report: no BuildCompletedEvent of the build will.
+	endBuild := func() {
+		b.addLost(dropped)
+		dropped = 0
+	}
+	defer endBuild()
 	for be := range in {
 		if be.Kind == buildSwitch {
+			endBuild()
 			b.mu.Lock()
 			cur, b.pending = b.pending[0], b.pending[1:]
 			b.mu.Unlock()
@@ -136,12 +202,25 @@ func (b *eventBus) translateLoop(in <-chan runtime.BuildEvent) {
 				feature = vertexFeature[be.Vertex]
 			}
 		}
-		b.Emit(translateBuildEvent(be, cur.src, cur.start, feature))
+		dropped += be.Dropped
+		ev := translateBuildEvent(be, cur.src, cur.start, feature)
+		if done, ok := ev.(events.BuildCompletedEvent); ok {
+			done.Dropped, dropped = dropped, 0
+			if !b.send(done) {
+				// Lost with the count it carried.
+				b.addLost(done.Dropped + 1)
+			}
+			continue
+		}
+		if !b.send(ev) {
+			dropped++
+		}
 	}
 }
 
 // Close flushes the build translator and stops accepting further events.
-// Safe to call from a defer.
+// It makes a last attempt to report events dropped and not yet
+// reported. Safe to call from a defer.
 func (b *eventBus) Close() {
 	if b == nil {
 		return
@@ -160,6 +239,11 @@ func (b *eventBus) Close() {
 	if ch != nil {
 		close(ch)
 		b.wg.Wait()
+	}
+	if b.out != nil {
+		b.sendMu.Lock()
+		b.reportLostLocked()
+		b.sendMu.Unlock()
 	}
 }
 

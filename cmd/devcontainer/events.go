@@ -78,7 +78,11 @@ func printEvent(w io.Writer, ev events.Event, level logLevel) {
 			_, _ = fmt.Fprint(w, e.Line)
 		}
 	case events.BuildCompletedEvent:
-		outf(w, "[build] done: %s\n", e.ImageID)
+		if e.Dropped > 0 {
+			outf(w, "[build] done: %s (%d events dropped)\n", e.ImageID, e.Dropped)
+		} else {
+			outf(w, "[build] done: %s\n", e.ImageID)
+		}
 	case events.FeatureResolveStartEvent:
 		outf(w, "[feature] resolving %s\n", e.Ref)
 	case events.FeatureResolvedEvent:

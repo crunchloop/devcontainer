@@ -67,7 +67,8 @@ type BuildOptions struct {
 	// Events optionally receives structured engine events for the
 	// duration of this Build call: ConfigResolved, ConfigWarning,
 	// BuildStart/Log/Layer/Completed, FeatureResolveStart, FeatureResolved.
-	// Drop-on-full; the engine never blocks on send. See package events
+	// Drop-on-full; the engine never blocks on send, and reports what it
+	// dropped (see events.WarnCodeEventsDropped). See package events
 	// (experimental until v1.0.0).
 	//
 	// Ownership: the caller owns the channel. The engine only writes —

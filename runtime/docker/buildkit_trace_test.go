@@ -118,19 +118,19 @@ func TestBuildkitTrace_VertexStartCompleteOnce(t *testing.T) {
 	d.handleAux(auxJSON(t, statusResponse(
 		[][]byte{vertex("sha256:aaa", "[1/2] RUN echo hi", false, true, false, "")},
 		nil,
-	)), ch)
+	)), newBuildEventSender(ch))
 
 	// Second update: same vertex, now also completed.
 	d.handleAux(auxJSON(t, statusResponse(
 		[][]byte{vertex("sha256:aaa", "[1/2] RUN echo hi", false, true, true, "")},
 		nil,
-	)), ch)
+	)), newBuildEventSender(ch))
 
 	// Third update: same vertex again — should emit nothing.
 	d.handleAux(auxJSON(t, statusResponse(
 		[][]byte{vertex("sha256:aaa", "[1/2] RUN echo hi", false, true, true, "")},
 		nil,
-	)), ch)
+	)), newBuildEventSender(ch))
 
 	got := drain(ch)
 	if len(got) != 2 {
@@ -154,7 +154,7 @@ func TestBuildkitTrace_CachedAndError(t *testing.T) {
 			vertex("sha256:err", "[2/2] RUN false", false, true, true, "exit code 1"),
 		},
 		nil,
-	)), ch)
+	)), newBuildEventSender(ch))
 
 	got := drain(ch)
 	if len(got) != 4 {
@@ -181,7 +181,7 @@ func TestBuildkitTrace_LogSplitsLines(t *testing.T) {
 	d.handleAux(auxJSON(t, statusResponse(
 		nil,
 		[][]byte{vertexLog("sha256:x", []byte("line one\nline two\n\nline three\n"))},
-	)), ch)
+	)), newBuildEventSender(ch))
 
 	got := drain(ch)
 	if len(got) != 3 {
@@ -199,12 +199,12 @@ func TestBuildkitTrace_MalformedSilentlyIgnored(t *testing.T) {
 	ch := make(chan runtime.BuildEvent, 4)
 
 	// Not valid base64.
-	d.handleAux(json.RawMessage(`"!!!not-base64!!!"`), ch)
+	d.handleAux(json.RawMessage(`"!!!not-base64!!!"`), newBuildEventSender(ch))
 	// Not a JSON string.
-	d.handleAux(json.RawMessage(`{"oops":true}`), ch)
+	d.handleAux(json.RawMessage(`{"oops":true}`), newBuildEventSender(ch))
 	// Valid base64 but garbage protobuf — protowire's Consume returns
 	// negative lengths and the decoder bails. No panic, no events.
-	d.handleAux(auxJSON(t, []byte{0xff, 0xff, 0xff, 0xff}), ch)
+	d.handleAux(auxJSON(t, []byte{0xff, 0xff, 0xff, 0xff}), newBuildEventSender(ch))
 
 	if got := drain(ch); len(got) != 0 {
 		t.Errorf("expected no events on malformed input, got %+v", got)
@@ -228,7 +228,7 @@ func TestBuildkitTrace_UnknownFieldsSkipped(t *testing.T) {
 	payload = protowire.AppendTag(payload, 100, protowire.BytesType)
 	payload = protowire.AppendString(payload, "future-field-value")
 
-	d.handleAux(auxJSON(t, payload), ch)
+	d.handleAux(auxJSON(t, payload), newBuildEventSender(ch))
 
 	got := drain(ch)
 	if len(got) != 2 {
@@ -252,7 +252,7 @@ func vertexLogOn(vertex string, stream int64, msg string) []byte {
 // feed sends one StatusResponse through the decoder.
 func feed(t *testing.T, d *buildkitTraceDecoder, ch chan runtime.BuildEvent, vertexes, logs [][]byte) {
 	t.Helper()
-	d.handleAux(auxJSON(t, statusResponse(vertexes, logs)), ch)
+	d.handleAux(auxJSON(t, statusResponse(vertexes, logs)), newBuildEventSender(ch))
 }
 
 // logLine is the part of a log BuildEvent the line-buffering tests
@@ -505,7 +505,7 @@ func TestBuildkitTrace_OpenBufferCap(t *testing.T) {
 		t.Errorf("open buffers = %d, want %d", len(d.partial), maxOpenLineBuffers)
 	}
 
-	d.flush(ch)
+	d.flush(newBuildEventSender(ch))
 	got := logLines(drain(ch))
 	if len(got) != maxOpenLineBuffers {
 		t.Fatalf("flushed lines = %d, want %d", len(got), maxOpenLineBuffers)
@@ -543,7 +543,7 @@ func TestStreamBuildOutput_FlushesTailAtEndOfBuild(t *testing.T) {
 		traceMsg(statusResponse(nil, [][]byte{vertexLogOn(v, 2, "line\nno newline")})),
 	)
 	ch := make(chan runtime.BuildEvent, 16)
-	if err := streamBuildOutput(context.Background(), body, ch); err != nil {
+	if err := streamBuildOutput(context.Background(), body, newBuildEventSender(ch)); err != nil {
 		t.Fatal(err)
 	}
 	assertLines(t, drain(ch), []logLine{
@@ -560,7 +560,7 @@ func TestStreamBuildOutput_FlushesTailOnBuildError(t *testing.T) {
 		map[string]any{"errorDetail": map[string]any{"message": "exit code 1"}, "error": "exit code 1"},
 	)
 	ch := make(chan runtime.BuildEvent, 16)
-	if err := streamBuildOutput(context.Background(), body, ch); err == nil {
+	if err := streamBuildOutput(context.Background(), body, newBuildEventSender(ch)); err == nil {
 		t.Fatal("want build error")
 	}
 	assertLines(t, drain(ch), []logLine{{v, vn, "stderr", "fatal: example failure"}})
@@ -574,7 +574,7 @@ func TestStreamBuildOutput_ClassicBuilderUnchanged(t *testing.T) {
 		map[string]any{"status": "Pulling fs layer", "id": "abc123"},
 	)
 	ch := make(chan runtime.BuildEvent, 16)
-	if err := streamBuildOutput(context.Background(), body, ch); err != nil {
+	if err := streamBuildOutput(context.Background(), body, newBuildEventSender(ch)); err != nil {
 		t.Fatal(err)
 	}
 	got := drain(ch)
@@ -589,5 +589,61 @@ func TestStreamBuildOutput_ClassicBuilderUnchanged(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("event[%d] = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// TestBuildEventSender_CountsDrops: events that find the channel full
+// are dropped and counted, and the count rides on the next event
+// delivered.
+func TestBuildEventSender_CountsDrops(t *testing.T) {
+	ch := make(chan runtime.BuildEvent, 2)
+	out := newBuildEventSender(ch)
+	for i := range 5 {
+		out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: fmt.Sprintf("line %d", i)})
+	}
+	got := drain(ch)
+	if len(got) != 2 || got[0].Dropped != 0 || got[1].Dropped != 0 {
+		t.Fatalf("first events = %+v, want 2 with Dropped 0", got)
+	}
+	out.send(runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:abc"})
+	out.send(runtime.BuildEvent{Kind: runtime.BuildEventLog, Message: "later"})
+	got = drain(ch)
+	if len(got) != 2 {
+		t.Fatalf("events = %+v, want 2", got)
+	}
+	if got[0].Kind != runtime.BuildEventCompleted || got[0].Dropped != 3 {
+		t.Errorf("completion = %+v, want Dropped 3", got[0])
+	}
+	if got[1].Dropped != 0 {
+		t.Errorf("next event Dropped = %d, want 0", got[1].Dropped)
+	}
+
+	// A nil channel discards without counting or panicking.
+	newBuildEventSender(nil).send(runtime.BuildEvent{Kind: runtime.BuildEventLog})
+	var nilSender *buildEventSender
+	nilSender.send(runtime.BuildEvent{Kind: runtime.BuildEventLog})
+}
+
+// TestStreamBuildOutput_CountsDrops: classic and BuildKit output of one
+// build share the call's drop count.
+func TestStreamBuildOutput_CountsDrops(t *testing.T) {
+	const v, vn = "sha256:aaa", "[1/1] RUN example"
+	body := buildStream(t,
+		map[string]any{"stream": "Step 1/1 : RUN example\n"},
+		traceMsg(statusResponse([][]byte{vertex(v, vn, false, true, false, "")}, nil)),
+		traceMsg(statusResponse(nil, [][]byte{vertexLogOn(v, 1, "a\nb\nc\n")})),
+	)
+	ch := make(chan runtime.BuildEvent, 1)
+	out := newBuildEventSender(ch)
+	if err := streamBuildOutput(context.Background(), body, out); err != nil {
+		t.Fatal(err)
+	}
+	// The classic line fits; START and three lines are dropped.
+	if got := drain(ch); len(got) != 1 || got[0].Message != "Step 1/1 : RUN example" {
+		t.Fatalf("events = %+v, want only the classic line", got)
+	}
+	out.send(runtime.BuildEvent{Kind: runtime.BuildEventCompleted, Digest: "sha256:abc"})
+	if got := drain(ch); len(got) != 1 || got[0].Dropped != 4 {
+		t.Errorf("completion = %+v, want Dropped 4", got)
 	}
 }

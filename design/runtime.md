@@ -242,10 +242,12 @@ neither works). Markers are mode 0644.
 
 ## 8. Events
 
-Buffered `chan<- Event` supplied via `EngineOptions.Events` or per-call.
 The Engine drops events on full channel rather than blocking — caller
-guarantees consumption pace. M2 emits the lifecycle and container events;
-build/feature/exec events arrive in M3 and beyond.
+guarantees consumption pace. Drops are counted and reported: a build's
+lost events in `BuildCompletedEvent.Dropped`, the rest in a `WarnEvent`
+(`events_dropped`) sent ahead of the next event that fits. M2 emits the
+lifecycle and container events; build/feature/exec events arrive in M3
+and beyond.
 
 Event ordering: monotonic `Seq uint64` field, allocated under a single
 atomic counter on the Engine. Consumers can sort/replay if they multiplex.
