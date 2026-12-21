@@ -65,7 +65,8 @@ func (b *eventBus) BuildChan(source events.BuildSource) chan<- runtime.BuildEven
 // FeatureBuildChan is BuildChan for the build that installs features.
 // stepFeature maps a BuildKit step name to the ID of the feature the
 // step installs ("" for other steps); its result fills Feature on the
-// build's BuildLogEvents and BuildLayerEvents.
+// build's BuildLogEvents and BuildLayerEvents. The translator calls it
+// for every event with a step name, so it must not block.
 func (b *eventBus) FeatureBuildChan(stepFeature func(stepName string) string) chan<- runtime.BuildEvent {
 	return b.buildChan(events.BuildSourceFeatures, stepFeature)
 }
