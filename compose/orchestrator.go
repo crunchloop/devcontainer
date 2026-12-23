@@ -195,6 +195,7 @@ func (o *Orchestrator) Up(ctx context.Context, plan *Plan) (UpResult, error) {
 			startedAccum := mapKeys(res.ContainerIDs)
 			sort.Strings(startedAccum)
 			return res, &PartialUpError{
+				Project: plan.ProjectName,
 				Started: startedAccum,
 				Failed:  firstSvc,
 				Err:     firstErr,
