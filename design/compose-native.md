@@ -391,7 +391,11 @@ Input: DownPlan { ProjectName string, RemoveImages bool, RemoveVolumes bool }
   came up and which didn't, plus the underlying error. **Does not roll
   back** by default — leaving the started containers makes debugging
   vastly easier (the user can exec into them, read logs). `Engine.Up`
-  surfaces this; the caller may then issue `Down` to clean up.
+  surfaces this; the caller may then issue `Down` to clean up. The
+  error carries the project name, so `Engine.ComposeServiceReport`
+  can read the failed service's state, exit code, restart count and
+  last output lines (bounded, newest kept, by stream) to show why it
+  failed.
 - **Idempotent retry:** re-running `Up` after a partial failure resumes
   cleanly — services already running with matching config-hash are
   reused; only the failed ones are retried.

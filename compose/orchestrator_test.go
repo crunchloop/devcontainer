@@ -520,6 +520,9 @@ func TestUp_PartialFailureSurfacesPartialError(t *testing.T) {
 	if pe.Failed != "api" {
 		t.Errorf("Failed=%q, want api", pe.Failed)
 	}
+	if pe.Project != "dc-x" {
+		t.Errorf("Project=%q, want dc-x", pe.Project)
+	}
 	if len(pe.Started) != 1 || pe.Started[0] != "db" {
 		t.Errorf("Started=%v, want [db]", pe.Started)
 	}

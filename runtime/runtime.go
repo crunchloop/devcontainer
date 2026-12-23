@@ -254,6 +254,11 @@ type ContainerDetails struct {
 	// Use State to disambiguate (running vs exited).
 	ExitCode int
 
+	// RestartCount is how many times the daemon restarted the container
+	// under its restart policy since it was last started by a caller.
+	// Zero for backends that do not report it.
+	RestartCount int
+
 	// FinishedAt is when the container's main process last exited. Zero
 	// for never-exited containers.
 	FinishedAt time.Time
@@ -601,3 +606,46 @@ const (
 	BuildEventCompleted    BuildEventKind = "completed"
 	BuildEventPullProgress BuildEventKind = "pull_progress"
 )
+
+// LogLine is one line a container wrote, without its line ending.
+type LogLine struct {
+	// Stream is "stdout" or "stderr". A container with a TTY writes
+	// both to one stream, reported as "stdout".
+	Stream string
+	Text   string
+}
+
+// Defaults for LogTailOptions fields left at zero.
+const (
+	DefaultLogTailLines = 100
+	DefaultLogTailBytes = 16 << 10
+)
+
+// LogTailOptions bounds ContainerLogTail. The newest output is kept.
+type LogTailOptions struct {
+	// Lines is the most lines returned; <= 0 means DefaultLogTailLines.
+	Lines int
+	// MaxBytes is the most bytes of line text returned; <= 0 means
+	// DefaultLogTailBytes. A single line longer than MaxBytes is cut
+	// to its first MaxBytes bytes (on a UTF-8 boundary).
+	MaxBytes int
+}
+
+// LogTail is the end of a container's output.
+type LogTail struct {
+	// Lines are the newest lines, oldest first.
+	Lines []LogLine
+	// Truncated reports that older output, or the end of a line, was
+	// left out to stay within the bounds.
+	Truncated bool
+}
+
+// LogTailer is implemented by backends that can read the end of a
+// container's output split by stream, without reading all of it. It is
+// optional: callers type-assert a Runtime to it.
+type LogTailer interface {
+	// ContainerLogTail returns the container's newest output lines
+	// within opts' bounds. It works on stopped and restarting
+	// containers.
+	ContainerLogTail(ctx context.Context, id string, opts LogTailOptions) (LogTail, error)
+}
