@@ -1,11 +1,49 @@
 package docker
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/crunchloop/devcontainer/runtime"
 )
+
+func TestRunCompose_DrainsStdoutOnExit(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("fake docker uses a shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	// Emit more than one read buffer and leave the last line unterminated.
+	const n = 16384
+	lines := make([]string, n)
+	for i := range lines {
+		lines[i] = strconv.Itoa(i)
+	}
+	script := "#!/bin/sh\necho failed >&2\nprintf '%s' '" + strings.Join(lines, "\n") + "'\nexit 17\n"
+	if err := os.WriteFile(filepath.Join(dir, composeBin), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan runtime.BuildEvent, n)
+	err := new(Runtime).runCompose(t.Context(), []string{"compose", "up"}, dir, events)
+	var failed *runtime.ComposeFailedError
+	if !errors.As(err, &failed) || failed.ExitCode != 17 || failed.Stderr != "failed" {
+		t.Fatalf("unexpected compose error: %v", err)
+	}
+	if len(events) != n {
+		t.Fatalf("got %d log events, want %d", len(events), n)
+	}
+	for i, want := range lines {
+		if ev := <-events; ev.Kind != runtime.BuildEventLog || ev.Message != want {
+			t.Fatalf("event %d: got %+v, want log %q", i, ev, want)
+		}
+	}
+}
 
 func TestComposeArgs_FilesInOrder(t *testing.T) {
 	got := composeArgs("dc-abc", []string{"a.yml", "b.yml"})
