@@ -146,7 +146,7 @@ func (r *Runtime) ComposeContainerID(ctx context.Context, spec runtime.ComposePs
 	return id, nil
 }
 
-// runCompose executes the compose subcommand and streams stdout/stderr
+// runCompose executes the compose subcommand and streams stdout
 // lines as BuildEvents (best-effort, drop-on-full; drops are counted in
 // BuildEvent.Dropped). Non-zero exit becomes a *ComposeFailedError
 // carrying captured stderr.
@@ -169,19 +169,10 @@ func (r *Runtime) runCompose(ctx context.Context, args []string, workingDir stri
 		return fmt.Errorf("compose start: %w", err)
 	}
 
-	// Stream stdout lines to events while the process runs.
-	out := newBuildEventSender(events) // used only by the goroutine below
-	doneStdout := make(chan struct{})
-	go func() {
-		defer close(doneStdout)
-		streamComposeOutput(stdoutPipe, out)
-	}()
-
-	waitErr := cmd.Wait()
-	<-doneStdout
-
-	if waitErr != nil {
-		return composeFailedFromExitErr(args, waitErr, &stderr)
+	// Wait closes StdoutPipe, so drain it first, including any buffered tail.
+	streamComposeOutput(stdoutPipe, newBuildEventSender(events))
+	if err := cmd.Wait(); err != nil {
+		return composeFailedFromExitErr(args, err, &stderr)
 	}
 	return nil
 }
