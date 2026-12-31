@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **compose** — Report why a service failed to start.
+  `Engine.ComposeServiceReport(ctx, project, service, opts)` returns
+  the service container's state, exit code, restart count and last
+  output lines. `compose.PartialUpError` gains `Project`, so a caller
+  can pair the two: `errors.As(err, &partial)`, then
+  `ComposeServiceReport(ctx, partial.Project, partial.Failed, …)`.
+  The lines are bounded by `runtime.LogTailOptions` (at most `Lines`
+  lines and `MaxBytes` bytes, newest kept, `Truncated` set when older
+  output was left out) and keep their stream.
+- **runtime** — `runtime.LogTailer`, an optional backend interface:
+  `ContainerLogTail` reads the end of a container's output, split into
+  stdout and stderr lines, without reading all of it. The docker
+  backend implements it (the daemon's `tail`; a TTY container's output
+  is all stdout). Its lines are ordered by the time the daemon read
+  them, not by where the daemon's log stored them, and the bound is
+  applied after ordering. The daemon reads the two streams separately,
+  so lines written close together on stdout and stderr can still be
+  out of order. `ContainerDetails.RestartCount` reports how many
+  times the daemon restarted the container under its restart policy.
+
 - **runtime** — `MountSpec.BindPropagation` sets a bind mount's mount
   propagation (Docker's `BindOptions.Propagation`: `rslave`, `rshared`,
   …). The older `Propagation` field is Docker's bind *consistency* and

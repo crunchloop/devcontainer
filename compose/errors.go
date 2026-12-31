@@ -71,6 +71,7 @@ func sortFields(in []UnsupportedField) []UnsupportedField {
 // running services stay running so the user can exec into them
 // and read logs.
 type PartialUpError struct {
+	Project string   // compose project name the services belong to
 	Started []string // service names whose containers are running
 	Failed  string   // service name that hit the error
 	Err     error    // underlying failure

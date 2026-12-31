@@ -51,12 +51,13 @@ func (r *Runtime) InspectContainer(ctx context.Context, id string) (*runtime.Con
 			Image: c.Image,
 			State: stateFrom(c.State),
 		},
-		Created:    parseTime(c.Created),
-		StartedAt:  stateStartedAt(c.State),
-		FinishedAt: stateFinishedAt(c.State),
-		ExitCode:   stateExitCode(c.State),
-		Mounts:     convertMounts(c.Mounts),
-		Health:     stateHealth(c.State),
+		Created:      parseTime(c.Created),
+		StartedAt:    stateStartedAt(c.State),
+		FinishedAt:   stateFinishedAt(c.State),
+		ExitCode:     stateExitCode(c.State),
+		RestartCount: c.RestartCount,
+		Mounts:       convertMounts(c.Mounts),
+		Health:       stateHealth(c.State),
 	}
 	if c.Config != nil {
 		out.User = c.Config.User
