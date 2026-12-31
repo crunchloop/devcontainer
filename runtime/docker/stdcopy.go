@@ -22,6 +22,13 @@ const (
 	headerSize = 8
 )
 
+// frameStarter is implemented by a destination that needs to know where
+// each frame begins; stdcopy calls StartFrame before writing a frame's
+// payload.
+type frameStarter interface {
+	StartFrame()
+}
+
 func stdcopy(outW, errW io.Writer, src io.Reader) error {
 	header := make([]byte, headerSize)
 	for {
@@ -55,6 +62,9 @@ func stdcopy(outW, errW io.Writer, src io.Reader) error {
 				return err
 			}
 			continue
+		}
+		if fs, ok := dst.(frameStarter); ok {
+			fs.StartFrame()
 		}
 		if _, err := io.CopyN(dst, src, int64(size)); err != nil {
 			return err

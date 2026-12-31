@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/moby/moby/client"
@@ -17,7 +19,13 @@ var _ runtime.LogTailer = (*Runtime)(nil)
 
 // ContainerLogTail implements runtime.LogTailer: the daemon returns only
 // the last opts.Lines lines, split by stream unless the container has a
-// TTY, and the byte bound keeps the newest of those.
+// TTY, each with the time the daemon read it. The lines are ordered by
+// that time rather than by where the daemon's log stored them, and the
+// bounds keep the newest. The timestamps are not returned.
+//
+// The daemon reads stdout and stderr separately and stamps a line when
+// it reads it, not when the process wrote it, so lines of the two
+// streams written close together can still be out of order.
 func (r *Runtime) ContainerLogTail(ctx context.Context, id string, opts runtime.LogTailOptions) (runtime.LogTail, error) {
 	lines, maxBytes := opts.Lines, opts.MaxBytes
 	if lines <= 0 {
@@ -38,6 +46,7 @@ func (r *Runtime) ContainerLogTail(ctx context.Context, id string, opts runtime.
 	res, err := r.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
+		Timestamps: true,
 		// One more than asked, to tell whether older output exists.
 		Tail: strconv.Itoa(lines + 1),
 	})
@@ -66,24 +75,84 @@ func (r *Runtime) ContainerLogTail(ctx context.Context, id string, opts runtime.
 	}
 	stdout.flush()
 	stderr.flush()
-	return boundLogTail(collector.lines, lines, maxBytes), nil
+	return boundLogTail(collector.sorted(), lines, maxBytes), nil
 }
 
 // tailCollector collects lines from both streams in the order the daemon
-// framed them.
+// framed them, each with the timestamp the daemon put in front of it.
 type tailCollector struct {
-	lines []runtime.LogLine
+	lines []timedLine
+	// last is the newest timestamp seen, given to a line that has none.
+	last time.Time
 }
 
-// streamLines splits one stream's bytes into lines.
+type timedLine struct {
+	at   time.Time
+	line runtime.LogLine
+}
+
+// sorted returns the lines ordered by timestamp. The sort is stable:
+// lines with equal timestamps keep the daemon's order.
+func (c *tailCollector) sorted() []runtime.LogLine {
+	sort.SliceStable(c.lines, func(i, j int) bool { return c.lines[i].at.Before(c.lines[j].at) })
+	out := make([]runtime.LogLine, len(c.lines))
+	for i, l := range c.lines {
+		out[i] = l.line
+	}
+	return out
+}
+
+func (c *tailCollector) add(stream string, raw []byte) {
+	at, text, ok := cutTimestamp(raw)
+	if ok {
+		if at.After(c.last) {
+			c.last = at
+		}
+	} else {
+		at = c.last
+	}
+	c.lines = append(c.lines, timedLine{at: at, line: runtime.LogLine{Stream: stream, Text: string(text)}})
+}
+
+// cutTimestamp splits the daemon's "<RFC 3339 time> " prefix off a line.
+func cutTimestamp(line []byte) (time.Time, []byte, bool) {
+	i := bytes.IndexByte(line, ' ')
+	if i <= 0 {
+		return time.Time{}, line, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, string(line[:i]))
+	if err != nil {
+		return time.Time{}, line, false
+	}
+	return at, line[i+1:], true
+}
+
+// streamLines splits one stream's bytes into lines. Each line starts
+// with the daemon's timestamp.
 type streamLines struct {
 	stream  string
 	out     *tailCollector
 	partial []byte
+	// continued is set when a frame starts in the middle of a line.
+	continued bool
+}
+
+// StartFrame is called by stdcopy before each frame. The daemon writes
+// one log message per frame, and a line longer than the daemon's buffer
+// arrives as several messages, each with its own timestamp: the copies
+// after the first are dropped.
+func (s *streamLines) StartFrame() {
+	s.continued = len(s.partial) > 0
 }
 
 func (s *streamLines) Write(p []byte) (int, error) {
 	n := len(p)
+	if s.continued {
+		s.continued = false
+		if _, rest, ok := cutTimestamp(p); ok {
+			p = rest
+		}
+	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
@@ -104,8 +173,7 @@ func (s *streamLines) flush() {
 }
 
 func (s *streamLines) emit() {
-	text := string(bytes.TrimSuffix(s.partial, []byte("\r")))
-	s.out.lines = append(s.out.lines, runtime.LogLine{Stream: s.stream, Text: text})
+	s.out.add(s.stream, bytes.TrimSuffix(s.partial, []byte("\r")))
 	s.partial = s.partial[:0]
 }
 

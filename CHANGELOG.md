@@ -22,7 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ContainerLogTail` reads the end of a container's output, split into
   stdout and stderr lines, without reading all of it. The docker
   backend implements it (the daemon's `tail`; a TTY container's output
-  is all stdout). `ContainerDetails.RestartCount` reports how many
+  is all stdout). Its lines are ordered by the time the daemon read
+  them, not by where the daemon's log stored them, and the bound is
+  applied after ordering. The daemon reads the two streams separately,
+  so lines written close together on stdout and stderr can still be
+  out of order. `ContainerDetails.RestartCount` reports how many
   times the daemon restarted the container under its restart policy.
 
 - **runtime** — `MountSpec.BindPropagation` sets a bind mount's mount

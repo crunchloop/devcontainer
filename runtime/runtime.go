@@ -633,7 +633,9 @@ type LogTailOptions struct {
 
 // LogTail is the end of a container's output.
 type LogTail struct {
-	// Lines are the newest lines, oldest first.
+	// Lines are the newest lines, oldest first. Backends that record
+	// when each line was read (docker does) order both streams by that
+	// time, which can differ from the order the process wrote them.
 	Lines []LogLine
 	// Truncated reports that older output, or the end of a line, was
 	// left out to stay within the bounds.
